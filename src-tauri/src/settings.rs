@@ -47,6 +47,8 @@ pub struct AppSettings {
     pub launch_at_login: bool,
     /// Show the player window immediately on a normal launch.
     pub open_window_on_launch: bool,
+    /// The first-run welcome tour has been completed or skipped.
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppSettings {
@@ -64,6 +66,7 @@ impl Default for AppSettings {
             notifications_enabled: true,
             launch_at_login: false,
             open_window_on_launch: false,
+            onboarding_completed: false,
         }
     }
 }
@@ -85,16 +88,22 @@ impl AppSettings {
         self
     }
 
-    /// Checks the fields needed to construct an engine.
-    pub fn validate(&self) -> Result<(), String> {
+    /// Checks the connection fields needed before a playlist is chosen.
+    pub fn validate_connection(&self) -> Result<(), String> {
         if self.client_id.trim().is_empty() {
             return Err("A Spotify Client ID is required.".to_owned());
         }
-        if self.playlist.trim().is_empty() {
-            return Err("A playlist ID, URI, or URL is required.".to_owned());
-        }
         if self.redirect_uri.trim().is_empty() {
             return Err("An OAuth redirect URI is required.".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Checks the fields needed to run the configured engine.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_connection()?;
+        if self.playlist.trim().is_empty() {
+            return Err("A playlist ID, URI, or URL is required.".to_owned());
         }
         Ok(())
     }
@@ -147,6 +156,10 @@ impl SettingsState {
     pub fn save(&self, next: AppSettings) -> Result<AppSettings, String> {
         let next = next.normalized();
         next.validate()?;
+        self.persist(next)
+    }
+
+    fn persist(&self, next: AppSettings) -> Result<AppSettings, String> {
         let json = serde_json::to_vec_pretty(&next)
             .map_err(|error| format!("Could not serialize settings: {error}"))?;
         let temporary = self.path.with_extension("json.tmp");
@@ -167,6 +180,17 @@ impl SettingsState {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.clone();
         Ok(next)
+    }
+
+    /// Records that the first-run tour was completed or skipped. Playlist
+    /// selection happens later, so this must work while the playlist is empty.
+    pub fn set_onboarding_completed(&self) -> Result<(), String> {
+        let mut next = self.current();
+        if next.onboarding_completed {
+            return Ok(());
+        }
+        next.onboarding_completed = true;
+        self.persist(next.normalized()).map(|_| ())
     }
 
     /// Builds the engine initializer for these settings.
@@ -196,7 +220,7 @@ impl SettingsState {
     /// Builds an Authenticator for on-demand Web API reads (playlist picker)
     /// from the current connection settings.
     pub fn authenticator(&self, settings: &AppSettings) -> Result<Authenticator, String> {
-        settings.validate()?;
+        settings.validate_connection()?;
         let auth_config = AuthConfig::new(
             settings.client_id.clone(),
             settings.redirect_uri.clone(),
@@ -214,7 +238,7 @@ pub fn engine_init(
     config_dir: &Path,
     resume_playback: bool,
 ) -> Result<EngineInit, String> {
-    settings.validate()?;
+    settings.validate_connection()?;
     let auth_config = AuthConfig::new(
         settings.client_id.clone(),
         settings.redirect_uri.clone(),
@@ -315,7 +339,19 @@ mod tests {
         assert!(settings.notifications_enabled);
         assert!(!settings.launch_at_login);
         assert!(!settings.open_window_on_launch);
+        assert!(!settings.onboarding_completed);
         assert_eq!(settings.poll_interval_secs, 90);
+    }
+
+    #[test]
+    fn connection_validation_allows_an_unconfigured_playlist() {
+        let settings = AppSettings {
+            client_id: "client".to_owned(),
+            playlist: String::new(),
+            ..AppSettings::default()
+        };
+        assert!(settings.validate_connection().is_ok());
+        assert!(settings.validate().is_err());
     }
 
     #[test]

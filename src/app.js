@@ -80,6 +80,34 @@
   const sleepSetTracks = $("sleep-set-tracks");
   const sleepCancel = $("sleep-cancel");
   const sleepError = $("sleep-error");
+  const onboardingLayer = $("onboarding-layer");
+  const tourOverlay = $("tour-overlay");
+  const tourRing = $("tour-ring");
+  const tourCard = $("tour-card");
+  const tourCopy = $("tour-copy");
+  const tourCounter = $("tour-counter");
+  const tourTitle = $("tour-title");
+  const tourText = $("tour-text");
+  const tourDots = $("tour-dots");
+  const tourSkip = $("tour-skip");
+  const tourNext = $("tour-next");
+  const onboardingPicker = $("onboarding-picker");
+  const onboardingPickerRefresh = $("onboarding-picker-refresh");
+  const onboardingPickerSearch = $("onboarding-picker-search");
+  const onboardingPickerStatus = $("onboarding-picker-status");
+  const onboardingPickerError = $("onboarding-picker-error");
+  const onboardingPickerErrorText = $("onboarding-picker-error-text");
+  const onboardingPickerRetry = $("onboarding-picker-retry");
+  const onboardingPickerList = $("onboarding-picker-list");
+  const onboardingManual = $("onboarding-manual");
+  const onboardingPlaylistLink = $("onboarding-playlist-link");
+  const onboardingPlaylistUseLink = $("onboarding-playlist-use-link");
+  const tourScrims = {
+    top: tourOverlay.querySelector(".tour-scrim-top"),
+    bottom: tourOverlay.querySelector(".tour-scrim-bottom"),
+    left: tourOverlay.querySelector(".tour-scrim-left"),
+    right: tourOverlay.querySelector(".tour-scrim-right"),
+  };
   const paletteCanvas = $("palette-canvas");
   const paletteContext = paletteCanvas.getContext("2d", { willReadFrequently: true });
   const ambientLayers = Array.from(document.querySelectorAll(".ambient-layer"));
@@ -105,6 +133,7 @@
   let currentView = "player";
   let currentViewTones = null;
   let settingsShuffleEnabled = true;
+  let settingsOnboardingCompleted = false;
   let userPlaylists = [];
   let playlistsLoading = false;
   let upNext = [];
@@ -117,6 +146,38 @@
   let searchNoticeTimer = 0;
   let panelStack = [];
   const panelTimers = new Map();
+  let onboardingActive = false;
+  let onboardingBooting = false;
+  let onboardingPhase = "idle";
+  let onboardingIndex = 0;
+  let onboardingPlaylists = [];
+  let onboardingLoading = false;
+  let onboardingRequest = 0;
+  let onboardingSelecting = false;
+  let onboardingPickerHideTimer = 0;
+
+  const TOUR_STEPS = [
+    {
+      targets: ["shuffle-toggle"],
+      title: "Shuffle, your way",
+      text: "Shuffle switches between a fresh random order and the playlist's original order.",
+    },
+    {
+      targets: ["search-open", "queue-open"],
+      title: "Find it. Line it up.",
+      text: "Search finds any track in your playlist, while Up next shows and reorders what plays later.",
+    },
+    {
+      targets: ["sleep-open"],
+      title: "Drift off on time",
+      text: "The sleep timer pauses playback after a set time or a number of tracks.",
+    },
+    {
+      targets: ["settings-open"],
+      title: "Make it yours",
+      text: "Settings is where you choose your playlist and adjust playback, shortcuts, and your connection.",
+    },
+  ];
 
   const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
   const motionAllowed = () => !REDUCED_MOTION.matches;
@@ -561,6 +622,12 @@
       for (const panel of panels) panel.inert = panel !== top;
       return;
     }
+    if (onboardingActive) {
+      playerView.inert = true;
+      overlay.inert = true;
+      for (const panel of panels) panel.inert = true;
+      return;
+    }
     playerView.inert = !overlay.hidden;
     overlay.inert = false;
     for (const panel of panels) panel.inert = false;
@@ -721,33 +788,36 @@
     }
   }
 
-  function trapModalFocus(event) {
-    const entry = topPanelEntry();
-    if (!entry) return;
-    const panel = entry.el;
-    const focusable = focusableElements(panel);
+  function trapFocusWithin(container, event) {
+    const focusable = focusableElements(container);
     if (!focusable.length) {
       event.preventDefault();
-      panel.focus({ preventScroll: true });
+      container.focus({ preventScroll: true });
       return;
     }
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
     const active = document.activeElement;
-    if (active === panel) {
+    if (active === container) {
       event.preventDefault();
       (event.shiftKey ? last : first).focus({ preventScroll: true });
       return;
     }
     if (event.shiftKey) {
-      if (active === first || !panel.contains(active)) {
+      if (active === first || !container.contains(active)) {
         event.preventDefault();
         last.focus({ preventScroll: true });
       }
-    } else if (active === last || !panel.contains(active)) {
+    } else if (active === last || !container.contains(active)) {
       event.preventDefault();
       first.focus({ preventScroll: true });
     }
+  }
+
+  function trapModalFocus(event) {
+    const entry = topPanelEntry();
+    if (!entry) return;
+    trapFocusWithin(entry.el, event);
   }
 
   function goBack() {
@@ -776,6 +846,354 @@
     hidePanel(top.el);
   }
 
+  // First-run tour and mandatory playlist onboarding --------------------------
+
+  function setOnboardingView(view) {
+    currentView = view;
+    if (app.dataset.view !== view) app.dataset.view = view;
+    applyViewTone(view);
+  }
+
+  function buildTourDots() {
+    tourDots.replaceChildren();
+    TOUR_STEPS.forEach(() => {
+      const dot = document.createElement("span");
+      dot.className = "tour-dot";
+      tourDots.append(dot);
+    });
+  }
+
+  function positionTourStep() {
+    const step = TOUR_STEPS[onboardingIndex];
+    if (!step) return;
+    const layerRect = tourOverlay.getBoundingClientRect();
+    const rects = step.targets
+      .map((id) => $(id)?.getBoundingClientRect())
+      .filter((rect) => rect && rect.width > 0 && rect.height > 0);
+    if (!rects.length || layerRect.width === 0) return;
+    const padding = 7;
+    const rawLeft = Math.min(...rects.map((rect) => rect.left)) - layerRect.left;
+    const rawRight = Math.max(...rects.map((rect) => rect.right)) - layerRect.left;
+    const rawTop = Math.min(...rects.map((rect) => rect.top)) - layerRect.top;
+    const rawBottom = Math.max(...rects.map((rect) => rect.bottom)) - layerRect.top;
+    const holeLeft = Math.max(4, rawLeft - padding);
+    const holeTop = Math.max(4, rawTop - padding);
+    const holeRight = Math.min(layerRect.width - 4, rawRight + padding);
+    const holeBottom = Math.min(layerRect.height - 4, rawBottom + padding);
+    const holeWidth = Math.max(0, holeRight - holeLeft);
+    const holeHeight = Math.max(0, holeBottom - holeTop);
+
+    tourScrims.top.style.height = `${holeTop}px`;
+    tourScrims.bottom.style.top = `${holeBottom}px`;
+    tourScrims.left.style.top = `${holeTop}px`;
+    tourScrims.left.style.width = `${holeLeft}px`;
+    tourScrims.left.style.height = `${holeHeight}px`;
+    tourScrims.right.style.top = `${holeTop}px`;
+    tourScrims.right.style.left = `${holeRight}px`;
+    tourScrims.right.style.height = `${holeHeight}px`;
+    tourRing.style.left = `${holeLeft}px`;
+    tourRing.style.top = `${holeTop}px`;
+    tourRing.style.width = `${holeWidth}px`;
+    tourRing.style.height = `${holeHeight}px`;
+
+    const margin = 16;
+    const gap = 18;
+    const cardWidth = tourCard.offsetWidth;
+    const cardHeight = tourCard.offsetHeight;
+    const cardLeft = clamp(holeLeft, margin, Math.max(margin, layerRect.width - margin - cardWidth));
+    let cardTop = holeBottom + gap;
+    if (cardTop + cardHeight > layerRect.height - margin) {
+      cardTop = Math.max(margin, holeTop - gap - cardHeight);
+    }
+    tourCard.style.left = `${Math.round(cardLeft)}px`;
+    tourCard.style.top = `${Math.round(cardTop)}px`;
+  }
+
+  function renderTourStep(index, { animate = true } = {}) {
+    const step = TOUR_STEPS[index];
+    if (!step) return;
+    onboardingIndex = index;
+    tourTitle.textContent = step.title;
+    tourText.textContent = step.text;
+    tourCounter.textContent = `${index + 1} / ${TOUR_STEPS.length}`;
+    Array.from(tourDots.children).forEach((dot, dotIndex) => {
+      dot.classList.toggle("is-active", dotIndex === index);
+      dot.classList.toggle("is-done", dotIndex < index);
+    });
+    positionTourStep();
+    if (animate && motionAllowed()) {
+      tourCopy.animate(
+        [
+          { opacity: 0, transform: "translateY(6px)" },
+          { opacity: 1, transform: "translateY(0)" },
+        ],
+        { duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+      );
+    }
+  }
+
+  function startTour() {
+    onboardingActive = true;
+    onboardingPhase = "tour";
+    window.clearTimeout(onboardingPickerHideTimer);
+    titlebarBack.hidden = true;
+    setOnboardingView("player");
+    onboardingLayer.hidden = false;
+    app.dataset.tour = "active";
+    onboardingPicker.hidden = true;
+    onboardingPicker.dataset.state = "opening";
+    tourOverlay.hidden = false;
+    tourOverlay.dataset.state = "opening";
+    tourOverlay.classList.add("tour-no-transition");
+    tourNext.disabled = false;
+    tourSkip.disabled = false;
+    buildTourDots();
+    renderTourStep(0, { animate: false });
+    void tourOverlay.offsetWidth;
+    tourOverlay.classList.remove("tour-no-transition");
+    applyLayerInertState();
+    window.requestAnimationFrame(() => {
+      if (!onboardingActive || onboardingPhase !== "tour") return;
+      tourOverlay.dataset.state = "open";
+      tourOverlay.focus({ preventScroll: true });
+    });
+  }
+
+  function startOnboardingPicker({ fromTour = false } = {}) {
+    onboardingPhase = "picker";
+    onboardingSelecting = false;
+    titlebarBack.hidden = true;
+    onboardingPickerError.hidden = true;
+    onboardingPickerSearch.value = "";
+    onboardingManual.open = false;
+    setOnboardingView("picker");
+    onboardingLayer.hidden = false;
+    delete app.dataset.tour;
+    onboardingPicker.hidden = false;
+    onboardingPicker.classList.remove("is-busy");
+    onboardingPicker.dataset.state = "opening";
+    void onboardingPicker.offsetWidth;
+    applyLayerInertState();
+    window.requestAnimationFrame(() => {
+      if (!onboardingActive || onboardingPhase !== "picker") return;
+      onboardingPicker.dataset.state = "open";
+      if (document.activeElement !== onboardingPickerSearch) {
+        const target = onboardingPickerSearch.disabled ? onboardingPicker : onboardingPickerSearch;
+        target.focus({ preventScroll: true });
+      }
+    });
+    loadOnboardingPlaylists();
+    window.clearTimeout(onboardingPickerHideTimer);
+    if (fromTour) {
+      onboardingPickerHideTimer = window.setTimeout(() => {
+        if (!onboardingActive) return;
+        tourOverlay.hidden = true;
+        tourOverlay.dataset.state = "opening";
+      }, 320);
+    } else {
+      tourOverlay.hidden = true;
+      tourOverlay.dataset.state = "opening";
+    }
+  }
+
+  function setOnboardingPickerBusy(busy) {
+    onboardingSelecting = busy;
+    onboardingPicker.classList.toggle("is-busy", busy);
+    onboardingPickerList.classList.toggle("is-busy", busy);
+    onboardingPickerSearch.disabled = busy;
+    onboardingPickerRefresh.disabled = busy;
+    onboardingPlaylistLink.disabled = busy;
+    onboardingPlaylistUseLink.disabled = busy;
+    onboardingPickerList.querySelectorAll("button").forEach((button) => {
+      button.disabled = busy;
+    });
+  }
+
+  async function loadOnboardingPlaylists() {
+    if (onboardingLoading || onboardingSelecting || !onboardingActive) return;
+    const request = ++onboardingRequest;
+    onboardingLoading = true;
+    onboardingPlaylists = [];
+    onboardingPickerList.replaceChildren();
+    onboardingPickerError.hidden = true;
+    onboardingPickerStatus.hidden = false;
+    onboardingPickerStatus.textContent = "Loading your playlists…";
+    onboardingPickerSearch.disabled = true;
+    onboardingPickerRefresh.disabled = true;
+    try {
+      const result = await invoke("list_user_playlists");
+      if (request !== onboardingRequest || !onboardingActive) return;
+      onboardingPlaylists = Array.isArray(result) ? result : [];
+      renderOnboardingPlaylists(true);
+    } catch (error) {
+      if (request !== onboardingRequest || !onboardingActive) return;
+      onboardingPickerStatus.hidden = true;
+      onboardingPickerErrorText.textContent = errorText(error);
+      onboardingPickerError.hidden = false;
+    } finally {
+      if (request === onboardingRequest) {
+        onboardingLoading = false;
+        if (!onboardingSelecting) {
+          onboardingPickerSearch.disabled = false;
+          onboardingPickerRefresh.disabled = false;
+          if (
+            onboardingActive &&
+            onboardingPhase === "picker" &&
+            (document.activeElement === onboardingPicker || document.activeElement === document.body)
+          ) {
+            onboardingPickerSearch.focus({ preventScroll: true });
+          }
+        }
+      }
+    }
+  }
+
+  function renderOnboardingPlaylists(animate = false) {
+    onboardingPickerError.hidden = true;
+    onboardingPickerList.replaceChildren();
+    if (!onboardingPlaylists.length) {
+      onboardingPickerStatus.hidden = false;
+      onboardingPickerStatus.textContent =
+        "No playlists found in this Spotify account. Add or follow one in Spotify, then refresh.";
+      return;
+    }
+    const query = onboardingPickerSearch.value.trim().toLowerCase();
+    const filtered = onboardingPlaylists.filter((playlist) => {
+      if (!query) return true;
+      return `${playlist.name || ""} ${playlist.owner || ""}`.toLowerCase().includes(query);
+    });
+    if (!filtered.length) {
+      onboardingPickerStatus.hidden = false;
+      onboardingPickerStatus.textContent = `No playlists match “${onboardingPickerSearch.value.trim()}”.`;
+      return;
+    }
+    onboardingPickerStatus.hidden = true;
+    for (const playlist of filtered) {
+      const count = Number(playlist.trackCount) || 0;
+      const item = document.createElement("li");
+      item.dataset.rowKey = playlist.id || String(playlist.name || "");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "playlist-option onboarding-playlist-option";
+      button.title = `Use ${playlist.name || "this playlist"}`;
+
+      const art = document.createElement("span");
+      art.className = "playlist-option-art";
+      art.setAttribute("aria-hidden", "true");
+      art.textContent = Array.from(String(playlist.name || "").trim())[0]?.toUpperCase() || "♪";
+      if (playlist.imageUrl) {
+        const coverImage = document.createElement("img");
+        coverImage.alt = "";
+        coverImage.loading = "lazy";
+        coverImage.decoding = "async";
+        coverImage.draggable = false;
+        coverImage.src = playlist.imageUrl;
+        coverImage.addEventListener("error", () => coverImage.remove());
+        art.append(coverImage);
+      }
+
+      const copy = document.createElement("span");
+      copy.className = "playlist-option-copy";
+      const name = document.createElement("strong");
+      name.textContent = playlist.name || "Untitled playlist";
+      const meta = document.createElement("small");
+      meta.textContent = `${count} item${count === 1 ? "" : "s"} · ${playlist.owner || "Spotify"}`;
+      copy.append(name, meta);
+
+      const arrow = document.createElement("span");
+      arrow.className = "playlist-option-check";
+      arrow.setAttribute("aria-hidden", "true");
+      arrow.innerHTML = iconMarkup("chevron-right");
+
+      button.append(art, copy, arrow);
+      button.addEventListener("click", () => chooseOnboardingPlaylist(playlist));
+      item.append(button);
+      onboardingPickerList.append(item);
+    }
+    if (animate) animateRenderedRows(onboardingPickerList, new Map(), 6);
+  }
+
+  async function chooseOnboardingPlaylist(playlist) {
+    if (onboardingSelecting || !onboardingActive || onboardingPhase !== "picker") return;
+    setOnboardingPickerBusy(true);
+    onboardingPickerError.hidden = true;
+    onboardingPickerStatus.hidden = false;
+    onboardingPickerStatus.textContent = `Loading ${playlist.name || "playlist"}…`;
+    try {
+      const current = await invoke("get_settings");
+      if (!onboardingActive) return;
+      const next = { ...current, playlist: playlist.id, onboardingCompleted: true };
+      await invoke("save_settings", { settings: next });
+      settingsOnboardingCompleted = true;
+      if (!onboardingActive) return;
+      onboardingPhase = "launching";
+      onboardingPickerStatus.textContent = "Starting OxyTune…";
+      if (state && state.status !== "setup") finishOnboardingUi();
+    } catch (error) {
+      if (!onboardingActive) return;
+      setOnboardingPickerBusy(false);
+      onboardingPickerStatus.hidden = true;
+      onboardingPickerErrorText.textContent = errorText(error);
+      onboardingPickerError.hidden = false;
+    }
+  }
+
+  async function finishTour() {
+    if (onboardingPhase !== "tour") return;
+    onboardingPhase = "leaving-tour";
+    tourNext.disabled = true;
+    tourSkip.disabled = true;
+    try {
+      await invoke("complete_onboarding");
+      settingsOnboardingCompleted = true;
+    } catch (error) {
+      showMessage(errorText(error));
+    }
+    if (!onboardingActive) return;
+    tourOverlay.dataset.state = "closing";
+    startOnboardingPicker({ fromTour: true });
+  }
+
+  function finishOnboardingUi() {
+    if (!onboardingActive) return;
+    onboardingActive = false;
+    onboardingBooting = false;
+    onboardingPhase = "idle";
+    delete app.dataset.tour;
+    onboardingRequest += 1;
+    onboardingLoading = false;
+    window.clearTimeout(onboardingPickerHideTimer);
+    onboardingLayer.hidden = true;
+    tourOverlay.hidden = true;
+    tourOverlay.dataset.state = "opening";
+    tourOverlay.classList.remove("tour-no-transition");
+    onboardingPicker.hidden = true;
+    onboardingPicker.dataset.state = "opening";
+    setOnboardingPickerBusy(false);
+    syncPanelsUi();
+  }
+
+  async function ensureOnboardingStarted() {
+    if (onboardingActive || onboardingBooting || state?.status !== "setup") return;
+    onboardingBooting = true;
+    try {
+      const settings = await invoke("get_settings");
+      if (onboardingActive || state?.status !== "setup") return;
+      if (settings.onboardingCompleted) {
+        onboardingActive = true;
+        startOnboardingPicker({ fromTour: false });
+      } else {
+        startTour();
+      }
+    } catch (error) {
+      if (onboardingActive || state?.status !== "setup") return;
+      showMessage(errorText(error));
+      startTour();
+    } finally {
+      onboardingBooting = false;
+    }
+  }
+
   // Settings ------------------------------------------------------------------
 
   function clearInvalidFields() {
@@ -797,6 +1215,7 @@
     $("setting-open-window").checked = Boolean(settings.openWindowOnLaunch);
     $("setting-shortcuts").checked = Boolean(settings.globalShortcutsEnabled);
     settingsShuffleEnabled = settings.shuffleEnabled !== false;
+    settingsOnboardingCompleted = Boolean(settings.onboardingCompleted);
     selectedPlaylistLabel.hidden = true;
     selectedPlaylistLabel.textContent = "";
     settingsScroll.scrollTop = 0;
@@ -834,6 +1253,7 @@
       openWindowOnLaunch: $("setting-open-window").checked,
       globalShortcutsEnabled: $("setting-shortcuts").checked,
       shuffleEnabled: settingsShuffleEnabled,
+      onboardingCompleted: settingsOnboardingCompleted,
     };
   }
 
@@ -1057,15 +1477,16 @@
 
   function renderControls(next) {
     const ready = Boolean(next.track) && next.status !== "starting" && next.status !== "error";
+    const setup = next.status === "setup";
     const buffering = next.status === "buffering";
     const playing = next.status === "playing";
     playPause.disabled = !ready;
     previousButton.disabled = !ready;
     nextButton.disabled = !ready;
-    shuffleToggle.disabled = !ready;
-    searchOpen.disabled = !ready;
-    queueOpen.disabled = !ready;
-    sleepOpen.disabled = !ready;
+    shuffleToggle.disabled = !ready && !setup;
+    searchOpen.disabled = !ready && !setup;
+    queueOpen.disabled = !ready && !setup;
+    sleepOpen.disabled = !ready && !setup;
     progress.disabled = !ready || !next.track?.durationMs;
     playPause.dataset.state = buffering ? "buffering" : playing ? "playing" : "paused";
     const playLabel = buffering ? "Loading track" : playing ? "Pause" : "Play";
@@ -1114,7 +1535,7 @@
       artist = next.track.artists?.length ? next.track.artists.join(", ") : "Unknown artist";
       album = next.track.album || "Spotify";
     } else {
-      title = "Preparing OxyTune…";
+      title = next.status === "setup" ? "Welcome to OxyTune" : "Preparing OxyTune…";
       artist = "\u00a0";
       album = "\u00a0";
     }
@@ -1574,6 +1995,11 @@
       showCoverPlaceholder();
       applyDefaultTheme(true);
     }
+    if (next.status === "setup") {
+      ensureOnboardingStarted();
+    } else if (onboardingActive) {
+      finishOnboardingUi();
+    }
   }
 
   // Event wiring --------------------------------------------------------------
@@ -1672,6 +2098,41 @@
     selectedPlaylistLabel.hidden = true;
   });
 
+  tourNext.addEventListener("click", () => {
+    if (onboardingPhase !== "tour") return;
+    if (onboardingIndex < TOUR_STEPS.length - 1) {
+      renderTourStep(onboardingIndex + 1);
+    } else {
+      finishTour();
+    }
+  });
+  tourSkip.addEventListener("click", () => {
+    if (onboardingPhase === "tour") finishTour();
+  });
+  onboardingPickerRefresh.addEventListener("click", loadOnboardingPlaylists);
+  onboardingPickerRetry.addEventListener("click", loadOnboardingPlaylists);
+  onboardingPickerSearch.addEventListener("input", () => renderOnboardingPlaylists(false));
+  onboardingPlaylistUseLink.addEventListener("click", () => {
+    const value = onboardingPlaylistLink.value.trim();
+    if (!value) {
+      onboardingPickerStatus.hidden = true;
+      onboardingPickerErrorText.textContent = "Paste a Spotify playlist link, URI, or ID first.";
+      onboardingPickerError.hidden = false;
+      onboardingPlaylistLink.focus();
+      return;
+    }
+    chooseOnboardingPlaylist({ id: value, name: "this playlist" });
+  });
+  onboardingPlaylistLink.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      onboardingPlaylistUseLink.click();
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (onboardingPhase === "tour") positionTourStep();
+  });
+
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       if (panelStack.length) {
@@ -1680,8 +2141,14 @@
       }
       return;
     }
-    if (event.key === "Tab" && panelStack.length) {
-      trapModalFocus(event);
+    if (event.key === "Tab") {
+      if (panelStack.length) {
+        trapModalFocus(event);
+        return;
+      }
+      if (onboardingActive) {
+        trapFocusWithin(onboardingPhase === "tour" ? tourOverlay : onboardingPicker, event);
+      }
     }
   });
 

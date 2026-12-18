@@ -63,7 +63,11 @@ impl From<&PlaylistTrack> for NowPlaying {
 
 #[cfg(test)]
 mod tests {
-    use super::pending_start_matches;
+    use super::{pending_start_matches, EngineHandle, EngineInit};
+    use crate::{
+        auth::{AuthConfig, Authenticator},
+        soloist::SoloistConfig,
+    };
 
     #[test]
     fn playback_state_confirms_start_only_for_the_requested_uri() {
@@ -78,6 +82,46 @@ mod tests {
         assert!(!pending_start_matches(Some("spotify:track:abc"), None));
         assert!(!pending_start_matches(None, Some("spotify:track:abc")));
         assert!(!pending_start_matches(None, None));
+    }
+
+    #[tokio::test]
+    async fn empty_playlist_enters_setup_without_starting_soloist() {
+        let dir = std::env::temp_dir().join(format!("oxytune-engine-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let auth = Authenticator::new(AuthConfig::new(
+            "preview-client",
+            "http://127.0.0.1:8888/callback",
+            dir.join("token.json"),
+        ))
+        .unwrap();
+        let init = EngineInit {
+            authenticator: auth,
+            soloist: SoloistConfig::new(
+                dir.join("soloist.exe"),
+                dir.join("soloist-data"),
+                dir.join("soloist-cache"),
+            ),
+            playlist: String::new(),
+            poll_interval: std::time::Duration::from_secs(90),
+            resume_on_launch: true,
+            remember_volume: true,
+            state_path: dir.join("playback-state.json"),
+            shuffle_enabled: true,
+        };
+        let handle = EngineHandle::spawn(init);
+        let mut entered_setup = false;
+        for _ in 0..100 {
+            if handle.snapshot().status == "setup" {
+                entered_setup = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(entered_setup, "engine should enter the setup state");
+        assert!(handle.snapshot().track.is_none());
+        assert!(handle.play_pause().await.is_err());
+        handle.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -98,7 +142,7 @@ pub enum SleepTimerStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerState {
-    /// `starting`, `paused`, `buffering`, `playing`, or `error`.
+    /// `starting`, `setup`, `paused`, `buffering`, `playing`, or `error`.
     pub status: String,
     /// Fatal startup/backend error shown by the interface, if any.
     pub error: Option<String>,
@@ -159,6 +203,14 @@ impl PlayerState {
             status: "error".to_owned(),
             error: Some(message.into()),
             speed: 0.0,
+            ..Self::starting()
+        }
+    }
+
+    /// Connected settings exist, but the owner still has to choose a playlist.
+    fn setup() -> Self {
+        Self {
+            status: "setup".to_owned(),
             ..Self::starting()
         }
     }
@@ -403,6 +455,17 @@ async fn engine_actor(
     state_tx: watch::Sender<PlayerState>,
 ) {
     loop {
+        if init.playlist.trim().is_empty() {
+            state_tx.send_replace(PlayerState::setup());
+            match wait_for_retry(&mut commands).await {
+                RetryWait::Retry => continue,
+                RetryWait::Reconfigure(next_init) => {
+                    init = *next_init;
+                    continue;
+                }
+                RetryWait::Shutdown => return,
+            }
+        }
         state_tx.send_replace(PlayerState::starting());
         match ConnectedEngine::initialize(&init, state_tx.clone()).await {
             Ok(mut engine) => match engine.run(&mut commands).await {

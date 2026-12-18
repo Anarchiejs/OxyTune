@@ -416,6 +416,71 @@
 
         <div id="action-message" class="action-message" role="status" aria-live="polite" hidden></div>
 
+        <section id="onboarding-layer" class="onboarding-layer" hidden>
+          <div id="tour-overlay" class="tour-overlay" role="dialog" aria-modal="true" tabindex="-1"
+            aria-labelledby="tour-title" aria-describedby="tour-text" data-state="opening" hidden>
+            <div class="tour-scrim tour-scrim-top" aria-hidden="true"></div>
+            <div class="tour-scrim tour-scrim-bottom" aria-hidden="true"></div>
+            <div class="tour-scrim tour-scrim-left" aria-hidden="true"></div>
+            <div class="tour-scrim tour-scrim-right" aria-hidden="true"></div>
+            <div class="tour-ring" id="tour-ring" aria-hidden="true"></div>
+            <div class="tour-card" id="tour-card">
+              <div class="tour-card-head">
+                <span class="panel-kicker">Quick tour</span>
+                <span class="tour-counter" id="tour-counter">1 / 4</span>
+              </div>
+              <div class="tour-copy" id="tour-copy">
+                <h2 id="tour-title">Shuffle, your way</h2>
+                <p id="tour-text" aria-live="polite">Shuffle switches between a fresh random order and the playlist's original order.</p>
+              </div>
+              <div class="tour-dots" id="tour-dots" aria-hidden="true"></div>
+              <div class="tour-actions">
+                <button id="tour-skip" class="tour-skip" type="button">Skip tour</button>
+                <button id="tour-next" class="primary-button tour-next" type="button">Continue</button>
+              </div>
+            </div>
+          </div>
+
+          <section id="onboarding-picker" class="panel onboarding-picker" data-state="opening"
+            role="dialog" aria-modal="true" aria-labelledby="onboarding-picker-title" tabindex="-1" hidden>
+            <header class="panel-header panel-header-row">
+              <div>
+                <span class="panel-kicker">One last step</span>
+                <h2 id="onboarding-picker-title">Choose your playlist</h2>
+              </div>
+              <button id="onboarding-picker-refresh" class="top-icon-button" type="button"
+                aria-label="Refresh playlists" title="Refresh playlists">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>
+              </button>
+            </header>
+            <div class="playlist-picker-body onboarding-picker-body">
+              <p class="onboarding-lead">Pick the playlist OxyTune should keep in sync. You can change it later in Settings.</p>
+              <label class="playlist-search">
+                <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+                <input id="onboarding-picker-search" type="search" placeholder="Search your playlists"
+                  aria-label="Search your playlists" autocomplete="off" spellcheck="false" />
+              </label>
+              <p id="onboarding-picker-status" class="playlist-picker-status" role="status" aria-live="polite"></p>
+              <div id="onboarding-picker-error" class="playlist-picker-error" role="alert" hidden>
+                <p id="onboarding-picker-error-text"></p>
+                <button id="onboarding-picker-retry" class="secondary-button" type="button">Retry</button>
+              </div>
+              <ul id="onboarding-picker-list" class="playlist-picker-list onboarding-picker-list"
+                aria-label="Your playlists"></ul>
+              <details id="onboarding-manual" class="onboarding-manual">
+                <summary>Use a playlist link instead</summary>
+                <div class="onboarding-manual-row">
+                  <input id="onboarding-playlist-link" type="text"
+                    placeholder="https://open.spotify.com/playlist/…" aria-label="Spotify playlist ID, URI, or URL"
+                    autocomplete="off" spellcheck="false" />
+                  <button id="onboarding-playlist-use-link" class="secondary-button" type="button">Use link</button>
+                </div>
+                <p class="field-hint">Paste a public playlist link or one from this Spotify account.</p>
+              </details>
+            </div>
+          </section>
+        </section>
+
         <div id="overlay" class="overlay is-visible" role="status">
           <div class="overlay-card">
             <div id="overlay-spinner" class="spinner large" aria-hidden="true"></div>

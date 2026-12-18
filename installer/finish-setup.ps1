@@ -94,6 +94,7 @@ try {
         notificationsEnabled = $true
         launchAtLogin = $false
         openWindowOnLaunch = $false
+        onboardingCompleted = $false
     }
     if (Test-Path -LiteralPath $settingsPath) {
         try {
@@ -196,35 +197,32 @@ try {
         }
     } while (-not $loginSucceeded)
 
-    Write-Step "Choose the playlist"
-    $existingPlaylist = [string]$settings["playlist"]
-    if ($existingPlaylist) {
-        Write-Host "Current playlist: $existingPlaylist"
+    Write-Step "Load your Spotify playlists"
+    $playlistsOutput = & $cliExe playlists --json 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host $playlistsOutput
+        throw "OxyTune could not read the playlists in the signed-in Spotify account."
     }
-    while ($true) {
-        $entered = (Read-Host "Paste the Spotify playlist ID, URI, or URL (Enter keeps the current one)").Trim()
-        if ($entered) { $playlist = $entered } else { $playlist = $existingPlaylist }
-        if (-not $playlist) {
-            Write-Host "A playlist is required."
-            continue
-        }
-        $env:OXYTUNE_PLAYLIST = $playlist
-        $playlistOutput = & $cliExe tracks $playlist 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0) {
-            $firstLine = ($playlistOutput -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
-            Write-Host $firstLine
-            break
-        }
-        Write-Host $playlistOutput
-        Write-Host "That playlist could not be loaded with the signed-in account."
-        if (-not (Read-YesNo "Try a different playlist?")) {
-            throw "A readable Spotify playlist is required to finish setup."
+    $jsonLine = ($playlistsOutput -split "`r?`n" | Where-Object { $_.Trim().StartsWith("[") } | Select-Object -Last 1)
+    try {
+        $loadedPlaylists = $jsonLine | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "OxyTune returned an unexpected playlist list."
+    }
+    $playlistCount = 0
+    if ($null -ne $loadedPlaylists) {
+        if ($loadedPlaylists -is [System.Array]) {
+            $playlistCount = $loadedPlaylists.Count
+        } else {
+            $playlistCount = 1
         }
     }
+    $playlistWord = if ($playlistCount -eq 1) { "playlist" } else { "playlists" }
+    Write-Host "Found $playlistCount $playlistWord in your Spotify account."
+    Write-Host "You will choose the one to use inside OxyTune after the short welcome tour."
 
     $settings["clientId"] = $clientId
     $settings["redirectUri"] = "http://127.0.0.1:8888/callback"
-    $settings["playlist"] = $playlist
     $settings["soloistBin"] = $soloistExe
     New-Item -ItemType Directory -Force -Path $configDir | Out-Null
     $temporarySettings = Join-Path $configDir "settings.json.tmp"

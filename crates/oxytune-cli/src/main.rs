@@ -1,7 +1,7 @@
 //! OxyTune command-line client.
 //!
 //! This binary wires the UI-independent core to a small terminal interface:
-//! `login`, `tracks`, and `play`. Playback is delegated to the official
+//! `login`, `playlists`, `tracks`, and `play`. Playback is delegated to the official
 //! Spotify Soloist daemon, and a live playlist sync runs while tracks play.
 //! It intentionally has no Tauri dependency.
 
@@ -21,7 +21,7 @@ use oxytune_core::{
         DEFAULT_REDIRECT_URI, REDIRECT_URI_ENV,
     },
     player::{run_playback, PlaybackStats, RunLimit},
-    playlist::{load_playlist, PlaylistLoad},
+    playlist::{list_user_playlists, load_playlist, PlaylistLoad},
     queue::ShuffledQueue,
     soloist::{SoloistBackend, SoloistConfig},
     sync::{PlaylistSync, DEFAULT_SYNC_INTERVAL},
@@ -102,6 +102,13 @@ enum Command {
         no_browser: bool,
     },
 
+    /// List every playlist in the signed-in user's Spotify library.
+    Playlists {
+        /// Print a single-line JSON array instead of a numbered text list.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Fetch every page of a playlist and list its regular tracks in playlist order.
     Tracks {
         /// Playlist ID, Spotify URI, or open.spotify.com playlist URL.
@@ -161,6 +168,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Command::Login { force, no_browser } => login(&authenticator, force, no_browser).await,
+        Command::Playlists { json } => playlists(&authenticator, json).await,
         Command::Tracks { playlist } => tracks(&authenticator, &playlist).await,
         Command::Play {
             playlist,
@@ -267,6 +275,39 @@ async fn login(authenticator: &Authenticator, force: bool, no_browser: bool) -> 
     println!("Signed in with Spotify.");
     println!("Token cached at {}", summary.cache_path.display());
     println!("Granted scopes: {}", summary.scopes.join(", "));
+    Ok(())
+}
+
+async fn playlists(authenticator: &Authenticator, json: bool) -> Result<()> {
+    let playlists = list_user_playlists(authenticator).await?;
+    if json {
+        println!("{}", serde_json::to_string(&playlists)?);
+        return Ok(());
+    }
+    if playlists.is_empty() {
+        println!("No playlists found in this Spotify account.");
+        return Ok(());
+    }
+    println!("Playlists in this Spotify account:");
+    for (index, playlist) in playlists.iter().enumerate() {
+        let items = if playlist.track_count == 1 {
+            "1 item".to_owned()
+        } else {
+            format!("{} items", playlist.track_count)
+        };
+        let owner = if playlist.owner.is_empty() {
+            "Unknown owner".to_owned()
+        } else {
+            playlist.owner.clone()
+        };
+        println!(
+            "{:>3}. {} - {} - {}",
+            index + 1,
+            playlist.name,
+            items,
+            owner
+        );
+    }
     Ok(())
 }
 
@@ -528,6 +569,12 @@ mod tests {
     fn clap_parses_pair_command() {
         let cli = Cli::try_parse_from(["oxytune", "pair"]).unwrap();
         assert!(matches!(cli.command, Command::Pair));
+    }
+
+    #[test]
+    fn clap_parses_playlists_json() {
+        let cli = Cli::try_parse_from(["oxytune", "playlists", "--json"]).unwrap();
+        assert!(matches!(cli.command, Command::Playlists { json: true }));
     }
 
     #[test]

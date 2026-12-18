@@ -55,6 +55,7 @@ DEFAULT_SETTINGS = {
     "notificationsEnabled": True,
     "launchAtLogin": False,
     "openWindowOnLaunch": False,
+    "onboardingCompleted": False,
 }
 
 
@@ -632,15 +633,9 @@ def prompt_client_id() -> str:
         print("That does not look like a Spotify Client ID. Copy the Client ID from the app overview.")
 
 
-def prompt_playlist() -> str:
-    detail("Use a playlist that the signed-in Spotify account can open.")
-    return ask_required("Paste the Spotify playlist ID, URI, or URL to use")
-
-
 def write_desktop_settings(
     destination_dir: Path,
     client_id: str,
-    playlist: str,
     soloist: Path,
 ) -> Path:
     settings_path = destination_dir / "settings.json"
@@ -657,7 +652,6 @@ def write_desktop_settings(
         {
             "clientId": client_id,
             "redirectUri": DEFAULT_REDIRECT_URI,
-            "playlist": playlist,
             "soloistBin": str(soloist),
         }
     )
@@ -682,33 +676,34 @@ def run_login(env: dict[str, str]) -> None:
             raise InstallerError("A Spotify Web API sign-in is required before the installer can continue.")
 
 
-def validate_playlist(env: dict[str, str]) -> bool:
-    info("Checking the playlist")
+def load_user_playlists(env: dict[str, str]) -> None:
+    info("Loading your Spotify playlists")
     completed = subprocess.run(
-        ["cargo", "run", "--release", "--locked", "--", "tracks", env["OXYTUNE_PLAYLIST"]],
+        ["cargo", "run", "--release", "--locked", "--", "playlists", "--json"],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
     )
-    if completed.returncode == 0:
-        first_line = next((line for line in completed.stdout.splitlines() if line.strip()), "Playlist loaded.")
-        detail(first_line.strip())
-        return True
-    if completed.stderr.strip():
-        print(completed.stderr.strip())
-    print("That playlist could not be loaded with the signed-in Spotify account.")
-    return False
-
-
-def prompt_valid_playlist(env: dict[str, str]) -> str:
-    while True:
-        playlist = prompt_playlist()
-        env["OXYTUNE_PLAYLIST"] = playlist
-        if validate_playlist(env):
-            return playlist
-        if not ask_yes_no("Try a different playlist?"):
-            raise InstallerError("A readable Spotify playlist is required to finish the installation.")
+    if completed.returncode != 0:
+        if completed.stderr.strip():
+            print(completed.stderr.strip())
+        raise InstallerError(
+            "OxyTune could not read the playlists in the signed-in Spotify account."
+        )
+    json_line = next(
+        (line for line in reversed(completed.stdout.splitlines()) if line.strip().startswith("[")),
+        None,
+    )
+    try:
+        playlists = json.loads(json_line) if json_line else None
+    except ValueError as error:
+        raise InstallerError("OxyTune returned an unexpected playlist list.") from error
+    if not isinstance(playlists, list):
+        raise InstallerError("OxyTune returned an unexpected playlist list.")
+    word = "playlist" if len(playlists) == 1 else "playlists"
+    detail(f"Found {len(playlists)} {word} in your Spotify account.")
+    detail("You will choose the one to use inside OxyTune after the short welcome tour.")
 
 
 def pair_soloist(env: dict[str, str]) -> None:
@@ -812,8 +807,8 @@ def install() -> None:
     )
 
     run_login(env)
-    playlist = prompt_valid_playlist(env)
-    settings_path = write_desktop_settings(settings_dir, client_id, playlist, soloist)
+    load_user_playlists(env)
+    settings_path = write_desktop_settings(settings_dir, client_id, soloist)
     detail(f"Desktop settings saved to {settings_path}")
 
     pair_soloist(env)

@@ -81,6 +81,11 @@ fn get_settings(settings: State<'_, SettingsState>) -> AppSettings {
 }
 
 #[tauri::command]
+fn complete_onboarding(settings: State<'_, SettingsState>) -> Result<(), String> {
+    settings.set_onboarding_completed()
+}
+
+#[tauri::command]
 async fn list_user_playlists(
     settings: State<'_, SettingsState>,
 ) -> Result<Vec<UserPlaylist>, String> {
@@ -274,6 +279,7 @@ fn main() {
             retry_playback,
             get_cover,
             get_settings,
+            complete_onboarding,
             save_settings,
             list_user_playlists,
             set_shuffle,
@@ -310,7 +316,9 @@ fn main() {
             let setup_started = std::time::Instant::now();
             let settings_state = SettingsState::load()?;
             let current = settings_state.current();
-            let show_on_start = cli_show_window || current.open_window_on_launch;
+            let show_on_start = cli_show_window
+                || current.open_window_on_launch
+                || current.playlist.trim().is_empty();
             let init = settings_state.engine_init(&current, true)?;
             let covers = Arc::new(CoverCache::new(settings_state.config_dir())?);
             app.manage(covers);

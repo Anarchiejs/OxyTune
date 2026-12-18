@@ -16,9 +16,9 @@ This is the current OxyTune window, shown with demo data. The borderless player 
 
 ### Option 1: Standard Windows installer (recommended)
 
-Download `OxyTune-Setup-0.2.0.exe` from the [v0.2.0 release](https://github.com/Anarchiejs/OxyTune/releases/tag/v0.2.0) and run it.
+Download `OxyTune-Setup-0.2.1.exe` from the [v0.2.1 release](https://github.com/Anarchiejs/OxyTune/releases/tag/v0.2.1) and run it.
 
-The setup wizard lets you choose the install folder, install for all users or only for you, and accept the MIT license. It creates OxyTune shortcuts on the Desktop and in the Start Menu. At the end, keep **Run OxyTune setup now** checked. A PowerShell window opens and guides you through the Spotify Developer Dashboard, the Soloist API key, Client ID, browser sign-in, playlist, and Soloist pairing. You can reopen this setup later from the **OxyTune Setup** Start Menu shortcut.
+The setup wizard lets you choose the install folder, install for all users or only for you, and accept the MIT license. It creates OxyTune shortcuts on the Desktop and in the Start Menu. At the end, keep **Run OxyTune setup now** checked. A PowerShell window opens and guides you through the Spotify Developer Dashboard, the Soloist API key, Client ID, browser sign-in, playlist list, and Soloist pairing. After sign-in it reads the playlists from the connected account and continues automatically; you choose the playlist inside OxyTune on first launch. You can reopen this setup later from the **OxyTune Setup** Start Menu shortcut.
 
 The installer downloads Spotify Soloist from Spotify's official server during installation. It does not include or redistribute the Soloist binary.
 
@@ -42,7 +42,7 @@ The source installer also includes an `install.sh` launcher for macOS and Linux.
 
 ## After installation
 
-OxyTune opens automatically when the installer finishes. It runs in the system tray, so click the OxyTune icon there to show the player again. Use the header buttons for shuffle, search, Up next, the sleep timer, and Settings. Settings lets you choose a playlist from your account and change startup or shortcut options.
+OxyTune opens automatically when the installer finishes. On the first launch after setup, a short welcome tour highlights the header controls. Continue through it or choose **Skip tour**, then pick your playlist from the connected account. The tour is not shown again, and the playlist can be changed later in Settings. OxyTune then runs in the system tray, so click the tray icon to show the player again. Use the header buttons for shuffle, search, Up next, the sleep timer, and Settings.
 
 With the standard installer, launch OxyTune from the Desktop or Start Menu. With the source installation, open `target\release` in the project folder and double-click `OxyTune.exe`.
 
@@ -175,7 +175,7 @@ cargo build --release -p oxytune-app --locked
 .\target\release\OxyTune.exe
 ```
 
-The executable is named `OxyTune.exe` with a capital O and T, while the Cargo package remains `oxytune-app`. It is a Windows GUI-subsystem program, so it does not open a console window. The normal launch starts in the tray with no visible window; use the tray icon, launch with `--show-window`, or enable **Open window on launch** to show the player.
+The executable is named `OxyTune.exe` with a capital O and T, while the Cargo package remains `oxytune-app`. It is a Windows GUI-subsystem program, so it does not open a console window. The normal launch starts in the tray with no visible window; use the tray icon, launch with `--show-window`, or enable **Open window on launch** to show the player. On an unconfigured first run with no playlist yet, OxyTune opens the window automatically for the welcome tour and playlist choice.
 
 `OxyTune.exe` embeds the HTML, CSS, and JavaScript assets from `src/`. It still needs the external official Soloist binary and the per-user configuration and cache directories.
 
@@ -185,7 +185,7 @@ To build the single-file Windows installer, install Inno Setup 6 and run:
 .\scripts\build-installer.ps1
 ```
 
-The output is `dist\OxyTune-Setup-0.2.0.exe`. The script stages the desktop and CLI executables separately because their names collide on case-insensitive Windows file systems. The installed CLI is placed in `cli\oxytune.exe`.
+The output is `dist\OxyTune-Setup-0.2.1.exe`. The script stages the desktop and CLI executables separately because their names collide on case-insensitive Windows file systems. The installed CLI is placed in `cli\oxytune.exe`.
 
 ### Configuration
 
@@ -215,11 +215,12 @@ A typical `settings.json` looks like this:
   "globalShortcutsEnabled": true,
   "notificationsEnabled": true,
   "launchAtLogin": false,
-  "openWindowOnLaunch": false
+  "openWindowOnLaunch": false,
+  "onboardingCompleted": true
 }
 ```
 
-If no Soloist path is configured, OxyTune checks `%LOCALAPPDATA%\OxyTune\soloist\soloist.exe`, then `soloist.exe` on `PATH`. The Web API token cache is the shared CLI `token.json`. If the settings are incomplete, the app exits without showing a window. The desktop app does not open a browser for login; run `oxytune login` to authorize the Web API. If engine startup fails, the window shows the error with **Retry** and **Settings** buttons.
+If no Soloist path is configured, OxyTune checks `%LOCALAPPDATA%\OxyTune\soloist\soloist.exe`, then `soloist.exe` on `PATH`. The Web API token cache is the shared CLI `token.json`. If the connection fields (Client ID or redirect URI) are missing, the app exits without showing a window. If the connection is configured but the playlist is still empty, the engine enters a setup state and the window shows the first-run flow. The desktop app does not open a browser for login; run `oxytune login` to authorize the Web API. If engine startup fails, the window shows the error with **Retry** and **Settings** buttons.
 
 The in-app Settings panel edits the playlist, Client ID, redirect URI, Soloist path, sync interval, resume, remembered volume, notifications, open-window behavior, launch at login, and global shortcuts. Validation errors appear inline. Playlist, connection, sync, resume, and volume changes reconfigure the engine and reload the playlist paused at 0:00. Shortcut, notification, and autostart toggles apply without interrupting playback.
 
@@ -233,6 +234,7 @@ The in-app Settings panel edits the playlist, Client ID, redirect URI, Soloist p
 - Upcoming queues, manual reordering, search history, and sleep timers are in memory only. A reload or restart starts a fresh queue from the saved current track when Resume is enabled.
 - Sleep timers can pause after 15, 30, 45, or 60 minutes, a custom 1 to 1440 minutes, or 1 to 99 track boundaries. Duration uses wall-clock time even when paused. Track timers count the current track as the first and decrement on natural advances or manual Next, not on Previous, seek, mode changes, or direct jumps.
 - The playlist picker calls `GET /me/playlists` with the existing `playlist-read-private` scope. It follows `next` pages of up to 50 items, loads on demand, marks the current playlist, and fills the selected ID into Settings without applying it until Save. Thumbnails are lazily loaded by the WebView with an initial-letter fallback.
+- First-run onboarding uses the same account playlist list fetched with `GET /me/playlists`; no playlist metadata is persisted. A small four-step spotlight tour covers the header buttons (Shuffle, Search and Up next, Sleep timer, Settings) with Continue and Skip tour. Completing or skipping it saves `onboardingCompleted`; choosing a playlist saves it, starts the engine, and makes later launches open directly into the player. If the app closes before a playlist is chosen, the next launch skips the tour and returns straight to the picker. A manual playlist link field remains available as a fallback.
 
 ### Global shortcuts and system integration
 
@@ -246,6 +248,7 @@ The in-app Settings panel edits the playlist, Client ID, redirect URI, Soloist p
 
 ```text
 oxytune [GLOBAL OPTIONS] login [--force] [--no-browser]
+oxytune [GLOBAL OPTIONS] playlists [--json]
 oxytune [GLOBAL OPTIONS] tracks <PLAYLIST>
 oxytune [GLOBAL OPTIONS] play <PLAYLIST> [--once | --max-tracks <N>] [--seed <SEED>] [--sync-interval <SECONDS>]
 oxytune [GLOBAL OPTIONS] pair
@@ -254,6 +257,7 @@ oxytune [GLOBAL OPTIONS] pair
 | Command | Behavior |
 | --- | --- |
 | `login` | Uses a valid cached Web API token if possible. Otherwise starts PKCE sign-in, prints the authorization URL, opens the browser unless `--no-browser` is given, waits for the loopback callback, exchanges the code, and saves the token. `--force` starts a new sign-in even when a cached token is usable. |
+| `playlists [--json]` | Lists every playlist in the signed-in account's Spotify library using `GET /me/playlists`, following pagination. `--json` prints one compact JSON array so the installers can read the count. |
 | `tracks <PLAYLIST>` | Loads every page and prints the regular tracks in playlist order. Non-track entries are counted as skipped. |
 | `play <PLAYLIST>` | Loads the playlist and its initial snapshot, starts Soloist, shuffles the playlist, and plays it in OxyTune's order. Repeats cycles until `Ctrl+C` by default. `--once` stops after one complete shuffled pass of the active listing. `--max-tracks N` stops after N playback attempts, including unavailable tracks. `--seed N` uses a reproducible shuffle. `--once` and `--max-tracks` cannot be combined. |
 | `pair` | Starts Soloist, waits up to five minutes for Spotify Connect pairing, then stops Soloist and exits. Select **OxyTune** in Spotify and start a track once while it waits. |

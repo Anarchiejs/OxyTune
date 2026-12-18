@@ -2818,7 +2818,7 @@ dependencies = [
 
 [[package]]
 name = "oxytune-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "oxytune-core",
@@ -2841,12 +2841,13 @@ dependencies = [
 
 [[package]]
 name = "oxytune-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
  "oxytune-core",
  "rand 0.8.5",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2855,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "oxytune-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "directories",
