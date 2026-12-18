@@ -4,7 +4,13 @@
 >
 > You also need a Spotify account, an internet connection, and a Spotify Developer Dashboard app. The installer helps you create the app.
 
-OxyTune is a small desktop player for one Spotify playlist. It can shuffle the playlist or keep its order, update the queue when the playlist changes, and stay in the Windows system tray while it plays. A command-line client is included as well.
+OxyTune is a desktop player for Spotify playlists. You can choose a playlist from your Spotify library in Settings, switch to another one later, and play it in shuffle mode or in playlist order. The queue updates when the playlist changes, and the app stays in the Windows system tray while it plays. A command-line client is included as well.
+
+## Preview
+
+![OxyTune desktop player shown with demo track data](docs/preview.png)
+
+This is the current OxyTune window, shown with demo data. The compact layout and the colors taken from the cover are here to stay, but expect the interface to change quite a bit in future versions.
 
 ## Installation
 
@@ -32,11 +38,11 @@ This single command starts the interactive installer. It installs the required t
 
 The first installation can take several minutes. On Windows, accept permission prompts for the dependency installers. If Python is missing, `install.cmd` installs it through winget first.
 
-The source installer also has an `install.sh` launcher for macOS and Linux, but the desktop app is only supported on Windows 11.
+The source installer also includes an `install.sh` launcher for macOS and Linux. Only the Windows 11 desktop app is supported.
 
 ## After installation
 
-OxyTune opens automatically when the installer finishes. It runs in the system tray, so click the OxyTune icon there to show the player again. The gear button opens Settings, where you can choose a playlist from your account, switch shuffle on or off, set a sleep timer, and change startup or shortcut options.
+OxyTune opens automatically when the installer finishes. It runs in the system tray, so click the OxyTune icon there to show the player again. Use the header buttons for shuffle, search, Up next, the sleep timer, and Settings. Settings lets you choose a playlist from your account and change startup or shortcut options.
 
 With the standard installer, launch OxyTune from the Desktop or Start Menu. With the source installation, open `target\release` in the project folder and double-click `OxyTune.exe`.
 
@@ -52,14 +58,14 @@ The rest of this document covers features, manual setup, and implementation deta
 - **Shuffle and playlist order:** shuffle mode keeps actual history for Previous and Next; ordered mode follows the playlist circularly. The mode can be switched without stopping the current track.
 - **Up next:** shows the current track and the future queue in actual play order. Rows can be played now, moved to Next, or moved up and down.
 - **Playlist search:** filters the current playlist in memory by title, artist, or album. Results can be played now or queued next.
-- **Sleep timer:** pauses after a wall-clock duration or a number of track boundaries. Duration and countdown work without an open window.
+- **Sleep timer:** pauses after a wall-clock duration or a number of track boundaries. The timer keeps running while the window is closed.
 - **Playlist picker:** lists the signed-in account's playlists on demand, with search, lazy cover thumbnails, and the reported item count.
 - **Desktop integrations:** tray controls, optional window on launch, global shortcuts, Windows media controls, track notifications, launch at login, resume, remembered volume, and a cover-derived color palette.
 - **Caches:** Web API tokens, desktop settings, a small playback session, diagnostic logs, and cover-art files. Playlist metadata stays in memory.
 
 ## Manual prerequisites
 
-Both installers above handle these requirements. For a manual installation or development work, you need:
+The installers above handle most of this setup automatically. For a manual installation or development work, you need:
 
 - **Windows 11** for the desktop app. The Rust core and CLI may work on other platforms, but other desktop platforms are not tested.
 - **Rust 1.85 or newer** with Cargo. The CLI also needs a working audio output device.
@@ -84,7 +90,7 @@ Both installers above handle these requirements. For a manual installation or de
 
 Personal apps are for personal, non-commercial use and may include the owner plus up to five users listed under **User Management**. Available endpoints, fields, and quotas depend on the tier and may change. If you need commercial use or a wider audience, see [Spotify's business access page](https://developer.spotify.com/business/apply).
 
-OxyTune calls two Personal Web API operations: `GET /playlists/{playlist_id}/items` (`get-playlists-items`) with `limit=100` and `offset`, and `GET /playlists/{playlist_id}` (`get-playlist`) restricted to `fields=snapshot_id` for snapshot checks. OAuth token calls go to Spotify's accounts service. Playback is delegated to official Soloist, not to another Web API endpoint.
+OxyTune uses three Personal Web API operations: `GET /playlists/{playlist_id}/items` (`get-playlists-items`) with `limit=100` and `offset`, `GET /playlists/{playlist_id}` (`get-playlist`) restricted to `fields=snapshot_id` for snapshot checks, and `GET /me/playlists` for the playlist picker. OAuth token calls go to Spotify's accounts service. Playback is delegated to official Soloist, not to another Web API endpoint.
 
 ### Install and configure Spotify Soloist
 
@@ -124,12 +130,10 @@ Run these commands from the repository root in PowerShell:
 
 ```powershell
 $env:OXYTUNE_CLIENT_ID = "paste-your-client-id-here"
+$env:OXYTUNE_SOLOIST_BIN = "$env:LOCALAPPDATA\OxyTune\soloist\soloist.exe"
 
 cargo run --release --locked -- login
 cargo run --release --locked -- pair
-
-# After the Soloist setup above:
-$env:OXYTUNE_SOLOIST_BIN = "$env:LOCALAPPDATA\OxyTune\soloist\soloist.exe"
 
 cargo run --release --locked -- tracks "PLAYLIST_ID_OR_URL"
 cargo run --release --locked -- play "PLAYLIST_ID_OR_URL" --max-tracks 2
@@ -338,6 +342,7 @@ install.sh                      macOS and Linux installer launcher
 installer/OxyTune.iss           Inno Setup script for the Windows installer
 installer/finish-setup.ps1      First-run Spotify, Soloist, and pairing guide
 scripts/build-installer.ps1     Builds the release binaries and setup executable
+docs/preview.png                Preview of the desktop player window
 ```
 
 Generated output such as `target/` and `src-tauri/gen/` is ignored, as are local environment files, OxyTune runtime data, and editor state.
@@ -392,7 +397,7 @@ The default check runs every 90 seconds during playback and at each later track 
 
 Inspect `%APPDATA%\OxyTune\soloist-cache\soloist.log` and rerun with `-v`. Check that the Windows default output device works and is not muted, that the account still has Premium, and that Soloist is the active device. An error event or roughly 10 seconds without a matching `track_changed` marks a track unavailable; the runtime logs `Track is unavailable; skipping it`, restarts Soloist, and moves on.
 
-A console window should not appear. If it does, make sure you launched the current `target\release\OxyTune.exe`, not an older copy. Desktop diagnostics are appended to `%APPDATA%\OxyTune\logs\oxytune.log`.
+A console window should not appear. If it does, make sure you launched the current `OxyTune.exe` from the Start Menu or Desktop shortcut, or `target\release\OxyTune.exe` for a source build. Desktop diagnostics are appended to `%APPDATA%\OxyTune\logs\oxytune.log`.
 
 ### Settings, shortcuts, notifications, or resume issues
 
@@ -405,7 +410,7 @@ A console window should not appear. If it does, make sure you launched the curre
 ## Limitations
 
 - **Soloist is external and expires:** update it from Spotify's official download page; do not redistribute the binary in this repository.
-- **Single playlist:** OxyTune plays one playlist at a time and loads its metadata only in memory.
+- **Playlist selection:** you can switch playlists in Settings. Changing the playlist reloads the engine and starts it paused at 0:00. Playlist metadata is kept only in memory.
 - **Immediate-queue behavior:** Soloist can hold only one appended lookahead and cannot remove it selectively. After manual queue edits, the engine overrides a mismatched old lookahead at the next track boundary; the old item stays at its moved position. A short transitional start of the old lookahead can occur.
 - **Resume scope:** only the current track URI, approximate position, playing flag, remembered volume, and shuffle preference persist. Upcoming order, manual queue changes, shuffle history, search state, and sleep timers are in memory only.
 - **Platform scope:** the desktop app is validated on Windows 11. The standalone Windows installer is built with Inno Setup by `scripts\build-installer.ps1`; Tauri bundling (`bundle.active` is false) is not used.
