@@ -8,7 +8,15 @@ OxyTune is a small desktop player for one Spotify playlist. It can shuffle the p
 
 ## Installation
 
-### Option 1: Install from the source code (available now)
+### Option 1: Standard Windows installer (recommended)
+
+Download `OxyTune-Setup-0.1.0.exe` from the [v0.1.0 release](https://github.com/Anarchiejs/OxyTune/releases/tag/v0.1.0) and run it.
+
+The setup wizard lets you choose the install folder, install for all users or only for you, and accept the MIT license. It creates OxyTune shortcuts on the Desktop and in the Start Menu. At the end, keep **Run OxyTune setup now** checked. A PowerShell window opens and guides you through the Spotify Developer Dashboard, the Soloist API key, Client ID, browser sign-in, playlist, and Soloist pairing. You can reopen this setup later from the **OxyTune Setup** Start Menu shortcut.
+
+The installer downloads Spotify Soloist from Spotify's official server during installation. It does not include or redistribute the Soloist binary.
+
+### Option 2: Install from the source code
 
 Copy the project to your PC, open a terminal in the project folder, and run:
 
@@ -26,15 +34,11 @@ The first installation can take several minutes. On Windows, accept permission p
 
 The source installer also has an `install.sh` launcher for macOS and Linux, but the desktop app is only supported on Windows 11.
 
-### Option 2: Standard installer (coming in a later release)
-
-A future release will be a single `.exe` with a regular Windows setup window. It is not available yet. Until then, use Option 1.
-
 ## After installation
 
 OxyTune opens automatically when the installer finishes. It runs in the system tray, so click the OxyTune icon there to show the player again. The gear button opens Settings, where you can choose a playlist from your account, switch shuffle on or off, set a sleep timer, and change startup or shortcut options.
 
-To start the app later, open `target\release` in the project folder and double-click `OxyTune.exe`.
+With the standard installer, launch OxyTune from the Desktop or Start Menu. With the source installation, open `target\release` in the project folder and double-click `OxyTune.exe`.
 
 ---
 
@@ -55,7 +59,7 @@ The rest of this document covers features, manual setup, and implementation deta
 
 ## Manual prerequisites
 
-The installer above handles these requirements. For a manual installation or development work, you need:
+Both installers above handle these requirements. For a manual installation or development work, you need:
 
 - **Windows 11** for the desktop app. The Rust core and CLI may work on other platforms, but other desktop platforms are not tested.
 - **Rust 1.85 or newer** with Cargo. The CLI also needs a working audio output device.
@@ -170,6 +174,14 @@ cargo build --release -p oxytune-app --locked
 The executable is named `OxyTune.exe` with a capital O and T, while the Cargo package remains `oxytune-app`. It is a Windows GUI-subsystem program, so it does not open a console window. The normal launch starts in the tray with no visible window; use the tray icon, launch with `--show-window`, or enable **Open window on launch** to show the player.
 
 `OxyTune.exe` embeds the HTML, CSS, and JavaScript assets from `src/`. It still needs the external official Soloist binary and the per-user configuration and cache directories.
+
+To build the single-file Windows installer, install Inno Setup 6 and run:
+
+```powershell
+.\scripts\build-installer.ps1
+```
+
+The output is `dist\OxyTune-Setup-0.1.0.exe`. The script stages the desktop and CLI executables separately because their names collide on case-insensitive Windows file systems. The installed CLI is placed in `cli\oxytune.exe`.
 
 ### Configuration
 
@@ -323,6 +335,9 @@ src-tauri/src/covers.rs         Cover-art cache
 install.py                      Cross-platform interactive installer
 install.cmd                     Windows installer launcher
 install.sh                      macOS and Linux installer launcher
+installer/OxyTune.iss           Inno Setup script for the Windows installer
+installer/finish-setup.ps1      First-run Spotify, Soloist, and pairing guide
+scripts/build-installer.ps1     Builds the release binaries and setup executable
 ```
 
 Generated output such as `target/` and `src-tauri/gen/` is ignored, as are local environment files, OxyTune runtime data, and editor state.
@@ -393,7 +408,7 @@ A console window should not appear. If it does, make sure you launched the curre
 - **Single playlist:** OxyTune plays one playlist at a time and loads its metadata only in memory.
 - **Immediate-queue behavior:** Soloist can hold only one appended lookahead and cannot remove it selectively. After manual queue edits, the engine overrides a mismatched old lookahead at the next track boundary; the old item stays at its moved position. A short transitional start of the old lookahead can occur.
 - **Resume scope:** only the current track URI, approximate position, playing flag, remembered volume, and shuffle preference persist. Upcoming order, manual queue changes, shuffle history, search state, and sleep timers are in memory only.
-- **Platform scope:** the desktop app is validated on Windows. Installer bundling is disabled (`bundle.active` is false); build the executable as shown above.
+- **Platform scope:** the desktop app is validated on Windows 11. The standalone Windows installer is built with Inno Setup by `scripts\build-installer.ps1`; Tauri bundling (`bundle.active` is false) is not used.
 - **Sleep timer:** a duration uses wall-clock time; a track timer counts completions and manual Next only. Timers are cleared by restart, Retry, or engine reload.
 - **Notifications and media keys:** native notification toast appearance and physical media-key presses depend on Windows settings and hardware and were not covered by automated checks.
 - **OxyTune is not affiliated with Spotify.** Spotify, Spotify Soloist, and their names are subject to Spotify's terms.
