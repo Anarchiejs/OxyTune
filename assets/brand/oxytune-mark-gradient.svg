@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="ot-title">
+  <title id="ot-title">OxyTune</title>
+  <defs>
+    <linearGradient id="ot-mark-gradient" x1="7" y1="3" x2="57" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFF0BD"/>
+      <stop offset=".44" stop-color="#8BF4D3"/>
+      <stop offset="1" stop-color="#3AB8F4"/>
+    </linearGradient>
+    <mask id="ot-mark-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <circle cx="32" cy="32" r="26" fill="#fff"/>
+      <path d="M16.5 36.8 C22.2 28.2 28.4 28.1 33.7 34.8 C38.1 40.2 43.8 39.6 48.2 33.2" fill="none" stroke="#000" stroke-width="6.2" stroke-linecap="round"/>
+    </mask>
+  </defs>
+  <rect width="64" height="64" fill="url(#ot-mark-gradient)" mask="url(#ot-mark-mask)"/>
+</svg>

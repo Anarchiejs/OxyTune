@@ -10,13 +10,13 @@ OxyTune is a desktop player for Spotify playlists. You can choose a playlist fro
 
 ![OxyTune desktop player shown with demo track data](docs/preview.png)
 
-This is the current OxyTune window, shown with demo data. The compact layout and the colors taken from the cover are here to stay, but expect the interface to change quite a bit in future versions.
+This is the current OxyTune window, shown with demo data. The borderless player and the rest of the interface follow the colour palette taken from the cover. The integrated title bar takes a matching tone for each view: Settings, Up next, Search, the sleep timer and the playlist picker each tint it differently, then it returns to the cover atmosphere on the player. The approved **Inner Wave** mark is shared by the header, the tray and the application icon; see [`assets/brand/README.md`](assets/brand/README.md) for the asset rules and regeneration command.
 
 ## Installation
 
 ### Option 1: Standard Windows installer (recommended)
 
-Download `OxyTune-Setup-0.1.1.exe` from the [v0.1.1 release](https://github.com/Anarchiejs/OxyTune/releases/tag/v0.1.1) and run it.
+Download `OxyTune-Setup-0.2.0.exe` from the [v0.2.0 release](https://github.com/Anarchiejs/OxyTune/releases/tag/v0.2.0) and run it.
 
 The setup wizard lets you choose the install folder, install for all users or only for you, and accept the MIT license. It creates OxyTune shortcuts on the Desktop and in the Start Menu. At the end, keep **Run OxyTune setup now** checked. A PowerShell window opens and guides you through the Spotify Developer Dashboard, the Soloist API key, Client ID, browser sign-in, playlist, and Soloist pairing. You can reopen this setup later from the **OxyTune Setup** Start Menu shortcut.
 
@@ -185,7 +185,7 @@ To build the single-file Windows installer, install Inno Setup 6 and run:
 .\scripts\build-installer.ps1
 ```
 
-The output is `dist\OxyTune-Setup-0.1.1.exe`. The script stages the desktop and CLI executables separately because their names collide on case-insensitive Windows file systems. The installed CLI is placed in `cli\oxytune.exe`.
+The output is `dist\OxyTune-Setup-0.2.0.exe`. The script stages the desktop and CLI executables separately because their names collide on case-insensitive Windows file systems. The installed CLI is placed in `cli\oxytune.exe`.
 
 ### Configuration
 
@@ -332,7 +332,8 @@ src-tauri/                      Tauri v2 desktop shell, commands, settings, and 
 src-tauri/src/main.rs           Tray, window, commands, shortcuts, notifications, event bridge
 src-tauri/src/settings.rs       Persisted settings and engine initialization
 src-tauri/src/media.rs          OS media-key integration
-src-tauri/src/covers.rs         Cover-art cache
+src-tauri/src/covers.rs          Cover-art cache
+assets/brand/                    Approved brand masters and usage notes
 .editorconfig                   Shared editor defaults
 .gitattributes                  Line-ending and binary-file rules
 .gitignore                      Ignored build output, secrets, runtime data, and tooling state
@@ -342,6 +343,7 @@ install.sh                      macOS and Linux installer launcher
 installer/OxyTune.iss           Inno Setup script for the Windows installer
 installer/finish-setup.ps1      First-run Spotify, Soloist, and pairing guide
 scripts/build-installer.ps1     Builds the release binaries and setup executable
+scripts/build-brand-assets.py    Generates the brand SVGs, PNG/ICO icons, and tray bitmaps
 docs/preview.png                Preview of the desktop player window
 ```
 

@@ -7,7 +7,7 @@ mod covers;
 mod media;
 mod settings;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use covers::CoverCache;
 use oxytune_core::{
@@ -32,6 +32,8 @@ const GLOBAL_SHORTCUTS: [(&str, &str); 4] = [
     ("CmdOrCtrl+Alt+Right", "next"),
     ("CmdOrCtrl+Alt+Shift+S", "shuffle"),
 ];
+
+static WINDOW_SHOW_REQUESTED: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
 
 #[tauri::command]
 fn get_state(engine: State<'_, EngineHandle>) -> PlayerState {
@@ -165,6 +167,21 @@ async fn clear_sleep_timer(engine: State<'_, EngineHandle>) -> Result<(), String
 }
 
 #[tauri::command]
+fn minimize_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.minimize().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn start_window_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.start_dragging().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn close_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.close().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn save_settings(
     settings: AppSettings,
     app: AppHandle,
@@ -268,12 +285,22 @@ fn main() {
             play_playlist_track,
             set_sleep_timer_duration,
             set_sleep_timer_tracks,
-            clear_sleep_timer
+            clear_sleep_timer,
+            minimize_window,
+            start_window_drag,
+            close_window
         ])
         .on_page_load(move |_webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                let window_ready_ms = WINDOW_SHOW_REQUESTED
+                    .get()
+                    .and_then(|requested| requested.lock().ok())
+                    .and_then(|requested| *requested)
+                    .map(|requested| requested.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
                 tracing::info!(
                     page_load_ms = startup.elapsed().as_millis() as u64,
+                    window_ready_ms,
                     path = %payload.url().path(),
                     "Desktop page load finished"
                 );
@@ -353,14 +380,13 @@ fn main() {
                 api.prevent_exit();
             }
         }
-        if let tauri::RunEvent::WindowEvent {
-            label,
-            event: tauri::WindowEvent::Destroyed,
-            ..
-        } = &event
-        {
+        if let tauri::RunEvent::WindowEvent { label, event, .. } = &event {
             if label == "main" {
-                schedule_working_set_trim(app, std::time::Duration::from_millis(800));
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    schedule_working_set_trim(app, std::time::Duration::from_millis(800));
+                } else if matches!(event, tauri::WindowEvent::ThemeChanged(_)) {
+                    refresh_tray_theme(app);
+                }
             }
         }
         let _ = app;
@@ -556,24 +582,62 @@ fn set_global_shortcuts(app: &AppHandle, enabled: bool) -> Result<(), String> {
 }
 
 fn show_window(app: &AppHandle) {
+    *WINDOW_SHOW_REQUESTED
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::time::Instant::now());
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        schedule_tray_refresh(app);
         return;
     }
+    let (width, height) = preferred_window_size(app);
     let result = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("OxyTune")
-        .inner_size(420.0, 690.0)
-        .min_inner_size(390.0, 620.0)
+        .inner_size(width, height)
+        .min_inner_size(360.0, 480.0)
         .resizable(false)
         .maximizable(false)
+        .decorations(false)
+        .shadow(true)
+        .background_color(tauri::window::Color(7, 16, 15, 255))
         .center()
         .build();
-    if let Err(error) = result {
-        eprintln!("could not create the OxyTune window: {error}");
+    match result {
+        Ok(window) => {
+            apply_rounded_corners(&window);
+            // Refresh the notification-area icon after the window build is queued,
+            // so a theme change while windowless never slows down reopening.
+            schedule_tray_refresh(app);
+        }
+        Err(error) => eprintln!("could not create the OxyTune window: {error}"),
     }
 }
+
+#[cfg(windows)]
+fn apply_rounded_corners(window: &tauri::WebviewWindow) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let preference = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &preference as *const _ as *const _,
+            std::mem::size_of_val(&preference) as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_rounded_corners(_window: &tauri::WebviewWindow) {}
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open OxyTune", true, None::<&str>)?;
@@ -594,8 +658,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         ],
     )?;
 
-    TrayIconBuilder::new()
-        .icon(tray_icon())
+    TrayIconBuilder::with_id("main")
+        .icon(tray_icon(app))
         .tooltip("OxyTune")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -649,37 +713,135 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn tray_icon() -> Image<'static> {
-    const SIZE: u32 = 32;
-    let mut pixels = vec![0_u8; (SIZE * SIZE * 4) as usize];
-    let accent = [73_u8, 211, 170];
-    let dark = [15_u8, 33, 29];
-    let light = [246_u8, 250, 247];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let dx = px - 16.0;
-            let dy = py - 16.0;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let mut color = [0_u8, 0, 0, 0];
-            if distance <= 15.2 {
-                color = [dark[0], dark[1], dark[2], 255];
-                if (9.8..=12.2).contains(&distance) {
-                    color = [accent[0], accent[1], accent[2], 255];
-                }
-                // A right-pointing play triangle inside the ring.
-                let in_triangle = (12.5..=22.5).contains(&px)
-                    && (9.5..=22.5).contains(&py)
-                    && (px - 12.5) <= 1.3 * (py - 9.5)
-                    && (px - 12.5) <= 1.3 * (22.5 - py);
-                if in_triangle {
-                    color = [light[0], light[1], light[2], 255];
-                }
+const DEFAULT_WINDOW_WIDTH: f64 = 448.0;
+const DEFAULT_WINDOW_HEIGHT: f64 = 736.0;
+const TRAY_SIZES: [u32; 8] = [16, 20, 24, 28, 32, 36, 40, 48];
+
+/// Keeps the compact player inside the primary monitor's work area, including
+/// at larger Windows display scales, without delaying window creation.
+fn preferred_window_size(app: &AppHandle) -> (f64, f64) {
+    let Ok(Some(monitor)) = app.primary_monitor() else {
+        return (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    };
+    let scale = monitor.scale_factor().max(0.5);
+    let work_area = monitor.work_area();
+    let available_width = f64::from(work_area.size.width) / scale;
+    let available_height = f64::from(work_area.size.height) / scale;
+    let width = DEFAULT_WINDOW_WIDTH.min((available_width - 24.0).max(380.0));
+    let height = DEFAULT_WINDOW_HEIGHT.min((available_height - 24.0).max(480.0));
+    (width, height)
+}
+
+fn tray_target_size(scale: f64) -> u32 {
+    let desired = (16.0 * scale).round() as i32;
+    TRAY_SIZES
+        .iter()
+        .copied()
+        .min_by_key(|size| ((*size as i32) - desired).abs())
+        .unwrap_or(32)
+}
+
+fn tray_rgba(on_light_taskbar: bool, size: u32) -> &'static [u8] {
+    match (on_light_taskbar, size) {
+        (false, 16) => &include_bytes!("../icons/tray/raw/tray-on-dark-16.rgba")[..],
+        (false, 20) => &include_bytes!("../icons/tray/raw/tray-on-dark-20.rgba")[..],
+        (false, 24) => &include_bytes!("../icons/tray/raw/tray-on-dark-24.rgba")[..],
+        (false, 28) => &include_bytes!("../icons/tray/raw/tray-on-dark-28.rgba")[..],
+        (false, 32) => &include_bytes!("../icons/tray/raw/tray-on-dark-32.rgba")[..],
+        (false, 36) => &include_bytes!("../icons/tray/raw/tray-on-dark-36.rgba")[..],
+        (false, 40) => &include_bytes!("../icons/tray/raw/tray-on-dark-40.rgba")[..],
+        (false, 48) => &include_bytes!("../icons/tray/raw/tray-on-dark-48.rgba")[..],
+        (true, 16) => &include_bytes!("../icons/tray/raw/tray-on-light-16.rgba")[..],
+        (true, 20) => &include_bytes!("../icons/tray/raw/tray-on-light-20.rgba")[..],
+        (true, 24) => &include_bytes!("../icons/tray/raw/tray-on-light-24.rgba")[..],
+        (true, 28) => &include_bytes!("../icons/tray/raw/tray-on-light-28.rgba")[..],
+        (true, 32) => &include_bytes!("../icons/tray/raw/tray-on-light-32.rgba")[..],
+        (true, 36) => &include_bytes!("../icons/tray/raw/tray-on-light-36.rgba")[..],
+        (true, 40) => &include_bytes!("../icons/tray/raw/tray-on-light-40.rgba")[..],
+        (true, 48) => &include_bytes!("../icons/tray/raw/tray-on-light-48.rgba")[..],
+        _ => &include_bytes!("../icons/tray/raw/tray-on-dark-32.rgba")[..],
+    }
+}
+
+fn tray_icon(app: &AppHandle) -> Image<'static> {
+    let scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| monitor.scale_factor())
+        .unwrap_or(1.0);
+    let size = tray_target_size(scale);
+    let on_light_taskbar = taskbar_uses_light_theme();
+    Image::new(tray_rgba(on_light_taskbar, size), size, size)
+}
+
+fn refresh_tray_theme(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id("main") else {
+        return;
+    };
+    if let Err(error) = tray.set_icon(Some(tray_icon(app))) {
+        tracing::debug!(%error, "Could not refresh the tray icon");
+    }
+}
+
+fn schedule_tray_refresh(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        refresh_tray_theme(&app);
+    });
+}
+
+#[cfg(windows)]
+fn taskbar_uses_light_theme() -> bool {
+    use windows::{
+        core::w,
+        Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+    };
+
+    let mut light_theme: u32 = 0;
+    let mut data_size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut light_theme as *mut u32 as *mut _),
+            Some(&mut data_size),
+        )
+    };
+    status.is_ok() && light_theme != 0
+}
+
+#[cfg(not(windows))]
+fn taskbar_uses_light_theme() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_size_follows_display_scale() {
+        assert_eq!(tray_target_size(1.0), 16);
+        assert_eq!(tray_target_size(1.25), 20);
+        assert_eq!(tray_target_size(1.5), 24);
+        assert_eq!(tray_target_size(2.0), 32);
+        assert_eq!(tray_target_size(3.0), 48);
+    }
+
+    #[test]
+    fn embedded_tray_icons_are_complete_rgba_bitmaps() {
+        for on_light_taskbar in [false, true] {
+            for size in TRAY_SIZES {
+                assert_eq!(
+                    tray_rgba(on_light_taskbar, size).len(),
+                    (size * size * 4) as usize,
+                    "tray bitmap {size}px (light taskbar: {on_light_taskbar})"
+                );
             }
-            let index = ((y * SIZE + x) * 4) as usize;
-            pixels[index..index + 4].copy_from_slice(&color);
         }
     }
-    Image::new_owned(pixels, SIZE, SIZE)
 }

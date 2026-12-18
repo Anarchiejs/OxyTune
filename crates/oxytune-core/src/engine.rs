@@ -61,6 +61,26 @@ impl From<&PlaylistTrack> for NowPlaying {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::pending_start_matches;
+
+    #[test]
+    fn playback_state_confirms_start_only_for_the_requested_uri() {
+        assert!(pending_start_matches(
+            Some("spotify:track:abc"),
+            Some("spotify:track:abc")
+        ));
+        assert!(!pending_start_matches(
+            Some("spotify:track:abc"),
+            Some("spotify:track:def")
+        ));
+        assert!(!pending_start_matches(Some("spotify:track:abc"), None));
+        assert!(!pending_start_matches(None, Some("spotify:track:abc")));
+        assert!(!pending_start_matches(None, None));
+    }
+}
+
 /// The active sleep timer, represented without per-second backend wakeups.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -371,6 +391,10 @@ fn read_saved_state(path: &std::path::Path) -> Option<SavedPlaybackState> {
             None
         }
     }
+}
+
+fn pending_start_matches(pending_uri: Option<&str>, state_uri: Option<&str>) -> bool {
+    matches!((pending_uri, state_uri), (Some(pending), Some(current)) if pending == current)
 }
 
 async fn engine_actor(
@@ -1081,6 +1105,35 @@ impl ConnectedEngine {
         self.start_entry_at(entry, 0).await
     }
 
+    /// Completes an explicitly requested start after Soloist has confirmed the
+    /// requested URI, then installs OxyTune's lookahead and applies the saved
+    /// resume position. Confirmation can arrive either as `track_changed` or as
+    /// a `playback_state` snapshot; the latter is the only signal Soloist sends
+    /// when the requested URI is already its current item (for example the
+    /// paused track restored at launch).
+    async fn confirm_pending_start(&mut self, uri: String) -> Result<u64, String> {
+        self.awaiting_start = None;
+        self.has_started_playback = true;
+        self.soloist_uri = Some(uri);
+        let resume_position = self.resume_after_start.take().unwrap_or(0);
+        self.state.position_ms = resume_position;
+        self.state.position_timestamp_ms = now_unix_ms();
+        self.state.speed = 0.0;
+        self.state.status = "buffering".to_owned();
+        self.state.error = None;
+        self.publish();
+        self.prepare_next_after_start().await?;
+        if resume_position > 0 {
+            self.backend
+                .seek(resume_position)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.state.position_timestamp_ms = now_unix_ms();
+            self.publish();
+        }
+        Ok(resume_position)
+    }
+
     async fn start_entry_at(
         &mut self,
         entry: QueuedTrack,
@@ -1146,6 +1199,32 @@ impl ConnectedEngine {
                 volume,
                 is_active,
             } => {
+                if pending_start_matches(self.awaiting_start.as_deref(), uri.as_deref()) {
+                    // A new URI normally confirms via track_changed, but Soloist
+                    // does not emit track_changed when play_uri targets the item
+                    // that is already loaded (a restored paused track, or a
+                    // replay of the current track). Treat a matching snapshot as
+                    // confirmation so the prepared track cannot stay buffering
+                    // forever and is never auto-paused by the startup guard below.
+                    let expected = self.awaiting_start.clone().unwrap_or_default();
+                    let resume_position = self.confirm_pending_start(expected).await?;
+                    tracing::debug!(
+                        uri = uri.as_deref().unwrap_or(""),
+                        "Start confirmed from playback_state"
+                    );
+                    self.soloist_status = status.clone();
+                    self.state.is_active = is_active;
+                    if let Some(volume) = volume {
+                        self.state.volume = volume;
+                    }
+                    if resume_position == 0 {
+                        self.set_position(position);
+                    }
+                    self.apply_soloist_status();
+                    self.finish_pending_sleep_pause(&status).await;
+                    self.publish();
+                    return Ok(());
+                }
                 // At startup Soloist may restore its previous paused/playing
                 // track from Spotify's stored session. Until the user starts
                 // OxyTune's prepared queue, use that snapshot only for volume
@@ -1269,25 +1348,7 @@ impl ConnectedEngine {
                 // the track OxyTune explicitly requested.
                 return Ok(());
             }
-            self.awaiting_start = None;
-            self.has_started_playback = true;
-            self.soloist_uri = Some(uri);
-            let resume_position = self.resume_after_start.take().unwrap_or(0);
-            self.state.position_ms = resume_position;
-            self.state.position_timestamp_ms = now_unix_ms();
-            self.state.speed = 0.0;
-            self.state.status = "buffering".to_owned();
-            self.state.error = None;
-            self.publish();
-            self.prepare_next_after_start().await?;
-            if resume_position > 0 {
-                self.backend
-                    .seek(resume_position)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                self.state.position_timestamp_ms = now_unix_ms();
-                self.publish();
-            }
+            self.confirm_pending_start(uri).await?;
             return Ok(());
         }
 
@@ -1319,6 +1380,13 @@ impl ConnectedEngine {
                     return Ok(());
                 }
             }
+        }
+
+        // A confirmation accepted from playback_state can be followed by the
+        // matching track_changed event. That duplicate describes the item that
+        // is already current and must not advance OxyTune's queue a second time.
+        if self.soloist_uri.as_deref() == Some(uri.as_str()) {
+            return Ok(());
         }
 
         // Unexpected track (autoplay or a stale restored item).

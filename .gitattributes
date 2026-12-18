@@ -8,3 +8,4 @@
 *.img binary
 *.woff binary
 *.woff2 binary
+*.rgba binary
