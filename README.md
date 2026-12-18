@@ -1,0 +1,407 @@
+# OxyTune
+
+> **SPOTIFY PREMIUM AND WINDOWS 11 ARE REQUIRED.**
+>
+> You also need a Spotify account, an internet connection, and a Spotify Developer Dashboard app. The installer helps you create the app.
+
+OxyTune is a small desktop player for one Spotify playlist. It can shuffle the playlist or keep its order, update the queue when the playlist changes, and stay in the Windows system tray while it plays. A command-line client is included as well.
+
+## Installation
+
+### Option 1: Install from the source code (available now)
+
+Copy the project to your PC, open a terminal in the project folder, and run:
+
+**Windows (PowerShell):**
+
+```powershell
+.\install.cmd
+```
+
+You can also double-click `install.cmd` in File Explorer.
+
+This single command starts the interactive installer. It installs the required tools and Rust, downloads Spotify Soloist, opens the Spotify Developer Dashboard pages, and asks for the few values it needs. Then it builds OxyTune and opens the app. Answer its questions with `Y` or `N` and keep the terminal open while it runs.
+
+The first installation can take several minutes. On Windows, accept permission prompts for the dependency installers. If Python is missing, `install.cmd` installs it through winget first.
+
+The source installer also has an `install.sh` launcher for macOS and Linux, but the desktop app is only supported on Windows 11.
+
+### Option 2: Standard installer (coming in a later release)
+
+A future release will be a single `.exe` with a regular Windows setup window. It is not available yet. Until then, use Option 1.
+
+## After installation
+
+OxyTune opens automatically when the installer finishes. It runs in the system tray, so click the OxyTune icon there to show the player again. The gear button opens Settings, where you can choose a playlist from your account, switch shuffle on or off, set a sleep timer, and change startup or shortcut options.
+
+To start the app later, open `target\release` in the project folder and double-click `OxyTune.exe`.
+
+---
+
+The rest of this document covers features, manual setup, and implementation details for developers.
+
+## Features
+
+- **Web API authorization:** OAuth 2.0 Authorization Code with PKCE for Spotify's Web API, using the single `playlist-read-private` scope. No Client Secret is needed or stored.
+- **Playlist loading:** follows every Spotify `next` page offset and reads up to 100 playlist items per request. Regular tracks become playback entries; episodes, local files, and unknown item types are skipped.
+- **Live sync:** checks the playlist's `snapshot_id` on every track change and every 90 seconds during playback. Changes are merged into the remaining queue without restarting the current track.
+- **Shuffle and playlist order:** shuffle mode keeps actual history for Previous and Next; ordered mode follows the playlist circularly. The mode can be switched without stopping the current track.
+- **Up next:** shows the current track and the future queue in actual play order. Rows can be played now, moved to Next, or moved up and down.
+- **Playlist search:** filters the current playlist in memory by title, artist, or album. Results can be played now or queued next.
+- **Sleep timer:** pauses after a wall-clock duration or a number of track boundaries. Duration and countdown work without an open window.
+- **Playlist picker:** lists the signed-in account's playlists on demand, with search, lazy cover thumbnails, and the reported item count.
+- **Desktop integrations:** tray controls, optional window on launch, global shortcuts, Windows media controls, track notifications, launch at login, resume, remembered volume, and a cover-derived color palette.
+- **Caches:** Web API tokens, desktop settings, a small playback session, diagnostic logs, and cover-art files. Playlist metadata stays in memory.
+
+## Manual prerequisites
+
+The installer above handles these requirements. For a manual installation or development work, you need:
+
+- **Windows 11** for the desktop app. The Rust core and CLI may work on other platforms, but other desktop platforms are not tested.
+- **Rust 1.85 or newer** with Cargo. The CLI also needs a working audio output device.
+- **Spotify Premium:** the Developer Dashboard app owner needs Premium, and Soloist playback requires Premium. The account creating the Soloist API key must have Premium too.
+- **A Spotify Developer Dashboard app** with its Client ID.
+- **Official Spotify Soloist**, downloaded and configured separately as described below.
+
+## Spotify setup
+
+### Create and configure the developer app
+
+1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), create an app, and copy its **Client ID**. A Client Secret is not used.
+2. Add this exact redirect URI in the app's settings:
+
+   ```text
+   http://127.0.0.1:8888/callback
+   ```
+
+3. If the Dashboard shows an **App scopes** setting, allow `playlist-read-private`.
+4. Check the app's **Web API tier** on the Dashboard overview. OxyTune assumes the **Personal** tier. A Client ID alone does not identify the tier.
+5. Sign in with the Spotify account that can access the playlist you want to play.
+
+Personal apps are for personal, non-commercial use and may include the owner plus up to five users listed under **User Management**. Available endpoints, fields, and quotas depend on the tier and may change. If you need commercial use or a wider audience, see [Spotify's business access page](https://developer.spotify.com/business/apply).
+
+OxyTune calls two Personal Web API operations: `GET /playlists/{playlist_id}/items` (`get-playlists-items`) with `limit=100` and `offset`, and `GET /playlists/{playlist_id}` (`get-playlist`) restricted to `fields=snapshot_id` for snapshot checks. OAuth token calls go to Spotify's accounts service. Playback is delegated to official Soloist, not to another Web API endpoint.
+
+### Install and configure Spotify Soloist
+
+OxyTune does not redistribute Soloist. Download it from the official [Spotify Soloist documentation](https://developer.spotify.com/personal/documentation/soloist) or the [downloads and updates page](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates). OxyTune was tested with Soloist `2.0.0.39`. Spotify Soloist builds expire after 90 days; an expired build exits with code 10 and must be replaced from the official download page.
+
+1. Extract the Windows x86_64 archive, for example to `%LOCALAPPDATA%\OxyTune\soloist\soloist.exe`, and check it:
+
+   ```powershell
+   $soloist = "$env:LOCALAPPDATA\OxyTune\soloist\soloist.exe"
+   & $soloist --version
+   ```
+
+2. In the Developer Dashboard, open **Spotify Soloist API Key** at <https://developer.spotify.com/dashboard/soloist> and generate or copy your personal API key. Treat it as a secret: never commit it, pass it as a command-line argument, or include it in screenshots, logs, or chat.
+3. Store the API key with Soloist's own command. It reads the secret from standard input:
+
+   ```powershell
+   $dataDir = "$env:APPDATA\OxyTune\soloist-data"
+   New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+   # Copy the key from the Dashboard first, then run:
+   $key = (Get-Clipboard -Raw).Trim()
+   $key | & $soloist setup-api-key --data-dir $dataDir
+   Remove-Variable key
+   Set-Clipboard -Value ' '
+   ```
+
+4. Point OxyTune at the executable, either with an environment variable or with `settings.json` in the desktop app:
+
+   ```powershell
+   $env:OXYTUNE_SOLOIST_BIN = $soloist
+   ```
+
+5. Pair Soloist once. Run `cargo run --release --locked -- pair` while the Spotify app is running on the same local network. OxyTune starts Soloist and waits up to five minutes. In Spotify's device picker select **OxyTune** and start playback once. Soloist stores the paired session in `%APPDATA%\OxyTune\soloist-data` and restores it automatically on later starts. Pairing is per Soloist data directory.
+
+## Quick start with the CLI
+
+Run these commands from the repository root in PowerShell:
+
+```powershell
+$env:OXYTUNE_CLIENT_ID = "paste-your-client-id-here"
+
+cargo run --release --locked -- login
+cargo run --release --locked -- pair
+
+# After the Soloist setup above:
+$env:OXYTUNE_SOLOIST_BIN = "$env:LOCALAPPDATA\OxyTune\soloist\soloist.exe"
+
+cargo run --release --locked -- tracks "PLAYLIST_ID_OR_URL"
+cargo run --release --locked -- play "PLAYLIST_ID_OR_URL" --max-tracks 2
+```
+
+During the first `pair`, select **OxyTune** in Spotify's device picker and start playback once. After pairing, `--max-tracks 2` plays two complete tracks and exits.
+
+To play indefinitely and stop with `Ctrl+C`:
+
+```powershell
+cargo run --release --locked -- play "PLAYLIST_ID_OR_URL"
+```
+
+To play one complete shuffled pass of the active playlist:
+
+```powershell
+cargo run --release --locked -- play "PLAYLIST_ID_OR_URL" --once
+```
+
+Or build once and invoke the executable directly:
+
+```powershell
+cargo build --release --locked
+.\target\release\oxytune.exe login
+.\target\release\oxytune.exe tracks "PLAYLIST_ID_OR_URL"
+.\target\release\oxytune.exe play "PLAYLIST_ID_OR_URL"
+```
+
+The playlist argument accepts a raw ID such as `3cEYpjA9oz9GiPac4AsH4n`, a URI such as `spotify:playlist:3cEYpjA9oz9GiPac4AsH4n`, or an `https://open.spotify.com/playlist/...` URL, including `?si=...` and `/intl-xx/` forms.
+
+## Desktop app
+
+The desktop app is a Tauri v2 application. It shares the Web API token cache and Soloist pairing with the CLI. Create the token with `oxytune login` first if needed.
+
+Build and launch the release executable:
+
+```powershell
+cargo build --release -p oxytune-app --locked
+.\target\release\OxyTune.exe
+```
+
+The executable is named `OxyTune.exe` with a capital O and T, while the Cargo package remains `oxytune-app`. It is a Windows GUI-subsystem program, so it does not open a console window. The normal launch starts in the tray with no visible window; use the tray icon, launch with `--show-window`, or enable **Open window on launch** to show the player.
+
+`OxyTune.exe` embeds the HTML, CSS, and JavaScript assets from `src/`. It still needs the external official Soloist binary and the per-user configuration and cache directories.
+
+### Configuration
+
+The desktop app stores its settings in `<config>/settings.json`. Missing fields keep their defaults, and environment variables override file values when settings are loaded:
+
+| Variable | Purpose |
+| --- | --- |
+| `OXYTUNE_CLIENT_ID` | Spotify Developer Dashboard Client ID |
+| `OXYTUNE_REDIRECT_URI` | Registered OAuth loopback redirect URI |
+| `OXYTUNE_PLAYLIST` | Playlist ID, URI, or URL |
+| `OXYTUNE_SOLOIST_BIN` | Path to the official Soloist executable |
+| `OXYTUNE_SYNC_INTERVAL` | Snapshot polling interval in seconds |
+| `OXYTUNE_CONFIG_DIR` | OxyTune config directory |
+
+A typical `settings.json` looks like this:
+
+```json
+{
+  "clientId": "your-spotify-client-id",
+  "redirectUri": "http://127.0.0.1:8888/callback",
+  "playlist": "PLAYLIST_ID_OR_URL",
+  "soloistBin": "C:\\Users\\you\\AppData\\Local\\OxyTune\\soloist\\soloist.exe",
+  "pollIntervalSecs": 90,
+  "resumeOnLaunch": true,
+  "rememberVolume": true,
+  "shuffleEnabled": true,
+  "globalShortcutsEnabled": true,
+  "notificationsEnabled": true,
+  "launchAtLogin": false,
+  "openWindowOnLaunch": false
+}
+```
+
+If no Soloist path is configured, OxyTune checks `%LOCALAPPDATA%\OxyTune\soloist\soloist.exe`, then `soloist.exe` on `PATH`. The Web API token cache is the shared CLI `token.json`. If the settings are incomplete, the app exits without showing a window. The desktop app does not open a browser for login; run `oxytune login` to authorize the Web API. If engine startup fails, the window shows the error with **Retry** and **Settings** buttons.
+
+The in-app Settings panel edits the playlist, Client ID, redirect URI, Soloist path, sync interval, resume, remembered volume, notifications, open-window behavior, launch at login, and global shortcuts. Validation errors appear inline. Playlist, connection, sync, resume, and volume changes reconfigure the engine and reload the playlist paused at 0:00. Shortcut, notification, and autostart toggles apply without interrupting playback.
+
+### Window, tray, and playback behavior
+
+- The tray menu offers Open, Play/Pause, Next, Previous, and Quit. Left-clicking the tray icon or launching OxyTune a second time opens or focuses the existing window.
+- Closing the window destroys the webview while the tray process, Soloist, shortcuts, media controls, notifications, and playback continue. Quit saves the session, pauses playback, stops Soloist, and exits.
+- Startup prepares a track in the configured mode and stays paused. With Resume on, the saved track, position, and playing state are restored. Remember volume restores the saved output level; without it, startup volume is 40.
+- Shuffle mode walks pre-shuffled cycles. Previous uses actual play history, puts the current track back at the front of the upcoming order, and Next replays that path without reshuffling. A new cycle never starts with the last played URI when at least two distinct URIs exist.
+- Ordered mode follows playlist order circularly, including duplicate positions. Switching shuffle off keeps the current track and playback position, then rebuilds upcoming in playlist order. Switching shuffle on starts a fresh shuffled cycle anchored at the current track.
+- Upcoming queues, manual reordering, search history, and sleep timers are in memory only. A reload or restart starts a fresh queue from the saved current track when Resume is enabled.
+- Sleep timers can pause after 15, 30, 45, or 60 minutes, a custom 1 to 1440 minutes, or 1 to 99 track boundaries. Duration uses wall-clock time even when paused. Track timers count the current track as the first and decrement on natural advances or manual Next, not on Previous, seek, mode changes, or direct jumps.
+- The playlist picker calls `GET /me/playlists` with the existing `playlist-read-private` scope. It follows `next` pages of up to 50 items, loads on demand, marks the current playlist, and fills the selected ID into Settings without applying it until Save. Thumbnails are lazily loaded by the WebView with an initial-letter fallback.
+
+### Global shortcuts and system integration
+
+- Global shortcuts are fixed: `Ctrl+Alt+Shift+Space` toggles Play/Pause, `Ctrl+Alt+Left` goes to Previous, `Ctrl+Alt+Right` goes to Next, and `Ctrl+Alt+Shift+S` toggles shuffle and persists the setting.
+- Global shortcuts are registered from Rust through `tauri-plugin-global-shortcut`. A registration conflict is shown in Settings and the previous set is restored.
+- Windows media keys and the system media overlay use `souvlaki` and System Media Transport Controls. A hidden top-level window anchors the controls while the webview is closed. Supported actions include play, pause, toggle, next, previous, stop, seek, volume, raise, and quit.
+- Track notifications are native Windows notifications, shown only when notifications are enabled and a different track reaches the playing state. They are not sent for initial preparation or pause/resume.
+- Launch at login is off by default and managed through the current user's Windows `Run` registry value.
+
+## Commands
+
+```text
+oxytune [GLOBAL OPTIONS] login [--force] [--no-browser]
+oxytune [GLOBAL OPTIONS] tracks <PLAYLIST>
+oxytune [GLOBAL OPTIONS] play <PLAYLIST> [--once | --max-tracks <N>] [--seed <SEED>] [--sync-interval <SECONDS>]
+oxytune [GLOBAL OPTIONS] pair
+```
+
+| Command | Behavior |
+| --- | --- |
+| `login` | Uses a valid cached Web API token if possible. Otherwise starts PKCE sign-in, prints the authorization URL, opens the browser unless `--no-browser` is given, waits for the loopback callback, exchanges the code, and saves the token. `--force` starts a new sign-in even when a cached token is usable. |
+| `tracks <PLAYLIST>` | Loads every page and prints the regular tracks in playlist order. Non-track entries are counted as skipped. |
+| `play <PLAYLIST>` | Loads the playlist and its initial snapshot, starts Soloist, shuffles the playlist, and plays it in OxyTune's order. Repeats cycles until `Ctrl+C` by default. `--once` stops after one complete shuffled pass of the active listing. `--max-tracks N` stops after N playback attempts, including unavailable tracks. `--seed N` uses a reproducible shuffle. `--once` and `--max-tracks` cannot be combined. |
+| `pair` | Starts Soloist, waits up to five minutes for Spotify Connect pairing, then stops Soloist and exits. Select **OxyTune** in Spotify and start a track once while it waits. |
+
+| Setting | CLI option | Environment variable | Default |
+| --- | --- | --- | --- |
+| Spotify app Client ID | `--client-id <ID>` | `OXYTUNE_CLIENT_ID` | required |
+| OAuth redirect URI | `--redirect-uri <URI>` | `OXYTUNE_REDIRECT_URI` | `http://127.0.0.1:8888/callback` |
+| Config directory | `--config-dir <DIR>` | `OXYTUNE_CONFIG_DIR` | per-user OxyTune config directory |
+| Soloist executable | `--soloist-bin <PATH>` | `OXYTUNE_SOLOIST_BIN` | `soloist.exe` or `soloist` on `PATH` |
+| Sync polling interval | `--sync-interval <SECONDS>` (on `play`, 1 to 3600) | - | 90 seconds |
+| Log verbosity | `-v` or `-vv` | - | warnings and OxyTune progress |
+
+`RUST_LOG` is intentionally ignored because a general `info` or `debug` directive would enable token-bearing HTTP request logs from third-party crates. OxyTune prints playlist metadata attribution in the CLI; the desktop interface does not include Spotify branding. Before redistributing the desktop app, review Spotify's current Developer Terms and Design Guidelines.
+
+## How OxyTune works
+
+### Authorization and token storage
+
+`oxytune login` creates an authorization URL with the single `playlist-read-private` scope, a PKCE verifier and S256 challenge, a random OAuth `state`, and the configured redirect URI. OxyTune binds the loopback callback listener before opening the browser, validates the callback path and state, and exchanges the code directly with `https://accounts.spotify.com/api/token` using the PKCE verifier. No Client Secret is sent.
+
+`token.json` stores the access token, refresh token, expiry, granted scopes, and owning Client ID. It is written atomically; on Unix the token file and a newly created config directory receive restrictive permissions. Expiring access tokens are refreshed shortly before expiry, refreshes are serialized within the process, and rotated refresh tokens are saved. An explicit `invalid_grant` removes the cache and requires signing in again. A Web API `401` triggers one forced refresh and retry.
+
+On a `429`, OxyTune checks `error.reason`. `QUOTA_EXCEEDED` stops immediately without retrying. Other rate limits wait for `Retry-After` and retry at most three times.
+
+### Playlist loading and sync
+
+`load_playlist` calls `GET /v1/playlists/{id}/items?limit=100&offset=...`, follows the offset in Spotify's `next` URL, and rejects a repeated offset. Tracks retain their playlist order and duplicates remain separate queue positions. Top-level JSON `null` slots and non-track items are skipped.
+
+`PlaylistSync::initialize` requests the snapshot with `fields=snapshot_id` and loads the playlist. The snapshot is kept in memory for the current process. `check_for_update` requests only `snapshot_id`; when it changes, the playlist is reloaded and returned for merging. A quota, revocation, access, missing-playlist, or invalid-reference failure stops further snapshot polling while the existing queue keeps playing. Transient failures are logged and retried at the next interval.
+
+### Queue and sync semantics
+
+In shuffle mode, `ShuffledQueue::sync_playlist` compares track URI multiplicities. New occurrences are inserted at random positions among remaining entries, existing future entries keep their relative order, and removed occurrences disappear from unprotected future entries. The current track and playback history are untouched. When a lookahead is already queued in Soloist, the runtime protects that first remaining entry so it is not skipped.
+
+In ordered mode, sync keeps the current track and rebuilds the future order from the new playlist after that position, keeping a protected Soloist lookahead first. If the current track disappears, it keeps playing while upcoming restarts from the new listing.
+
+The CLI runtime checks for updates on each track change after the first and on its poll timer, without restarting the current track. The desktop actor runs the same queue and sync rules while handling UI commands, Soloist events, snapshot timers, and sleep deadlines.
+
+### Soloist supervision
+
+`SoloistBackend` starts the official executable with `--device-name OxyTune`, the configured data and cache directories, and `--ws 127.0.0.1:0`. It redirects Soloist output to `<config>/soloist-cache/soloist.log` and supervises the child process with `kill_on_drop(true)`. OxyTune refuses to attach to an already reachable Soloist instance using the same data directory.
+
+Once connected, OxyTune activates the device, disables Soloist shuffle and repeat, sends `play` for the selected track, and preloads OxyTune's next track with `add_to_queue`. A track ends when Soloist reports the following item or playback becomes idle. If Soloist started an unexpected item, OxyTune corrects the queue. At the final track of a limited run the backend pauses Soloist and stops the supervised process.
+
+An error event or a 10-second start timeout marks a track unavailable. Soloist may accept an unplayable URI without emitting `track_changed`; the next start stops that process and launches a fresh one with the same stored session before trying the next queue entry. The local WebSocket API is bound to loopback only.
+
+## Data files and privacy
+
+OxyTune uses these files under its config directory (by default `%APPDATA%\OxyTune` on Windows, `$XDG_CONFIG_HOME/OxyTune` or `~/.config/OxyTune` on Linux, and `~/Library/Application Support/OxyTune` on macOS):
+
+| File or directory | Contents |
+| --- | --- |
+| `token.json` | Web API access and refresh tokens. Delete it to sign out locally. |
+| `settings.json` | Desktop configuration. Contains no token or Soloist API key. |
+| `playback-state.json` | Small resume state: last track URI, approximate position, playing flag, and optional remembered volume. Delete it to forget the saved playback session. |
+| `covers/*.img` | Derived cover-art cache keyed by SHA-256 of the image URL. Safe to delete. |
+| `logs/oxytune.log` | Desktop diagnostics. Appended across runs; never contains tokens or API keys. |
+| `soloist-data/` | Managed by Soloist: API key, paired Connect session, and settings. Treat it as sensitive. |
+| `soloist-cache/` | Soloist's volatile cache and its own log. |
+
+`OXYTUNE_CONFIG_DIR` or `--config-dir` changes the base directory. On Windows the files inherit the user's profile ACLs. On Unix, newly created token files use mode `0600` and a new config directory uses `0700`.
+
+Playlist and track metadata stay in memory for the current process. The only persisted media files are cover-art files derived for display. OxyTune sends no telemetry and does not use Spotify content to train or feed an AI or machine-learning model. Network calls go to Spotify's accounts and Web API services from OxyTune and to Spotify playback services from official Soloist.
+
+Do not share `token.json`, `soloist-data`, `soloist-cache`, or logs. To reset authorization locally, delete `token.json`; to remove Soloist state too, delete `soloist-data` and `soloist-cache`. Revoke the developer app at <https://www.spotify.com/account/apps/> and rotate the Soloist API key in the Dashboard when needed.
+
+## Repository layout
+
+```text
+Cargo.toml, Cargo.lock          Workspace manifest and pinned dependency graph
+crates/oxytune-core/            Shared auth, playlist, queue, playback, and Soloist code
+crates/oxytune-cli/             `oxytune` command-line client and smoke tests
+src/                            Desktop HTML, CSS, and JavaScript (no bundler)
+src-tauri/                      Tauri v2 desktop shell, commands, settings, and icons
+src-tauri/src/main.rs           Tray, window, commands, shortcuts, notifications, event bridge
+src-tauri/src/settings.rs       Persisted settings and engine initialization
+src-tauri/src/media.rs          OS media-key integration
+src-tauri/src/covers.rs         Cover-art cache
+.editorconfig                   Shared editor defaults
+.gitattributes                  Line-ending and binary-file rules
+.gitignore                      Ignored build output, secrets, runtime data, and tooling state
+install.py                      Cross-platform interactive installer
+install.cmd                     Windows installer launcher
+install.sh                      macOS and Linux installer launcher
+```
+
+Generated output such as `target/` and `src-tauri/gen/` is ignored, as are local environment files, OxyTune runtime data, and editor state.
+
+## Development and tests
+
+Run the test suite, lint check, and formatting check from the repository root:
+
+```powershell
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo fmt --all -- --check
+```
+
+The tests use local mock HTTP servers, synthetic fixtures, paused Tokio time, and a fake playback backend. They need no Spotify account. Coverage includes PKCE login callbacks, token refresh and rate-limit handling, paginated playlist loading, playlist picker data, shuffle and ordered queues, navigation history, playlist sync merging, the playback runtime, Soloist event parsing, sleep timers, desktop settings, and cover-cache behavior.
+
+Manual checks on Windows 11 with a real Spotify account and Soloist `2.0.0.39` have covered login, playlist loading, two-track playback with snapshot polling, the desktop controls, tray reopening, window close with continued playback, cover caching, Settings persistence, global-shortcut and media-control registration, notifications, launch at login, playlist selection, shuffle switching, Up next, search, sleep timers, and the open-window option. Hardware media-key presses, physical global-shortcut presses, tray menu clicks, and notification toast appearance still need a manual check on the target machine.
+
+## Performance
+
+On one Windows 11 machine with a warm disk cache and 12 logical CPUs, the release desktop engine became ready in a median of about 0.97 seconds after startup overlap work, compared with about 2.07 seconds before. In windowless mode the OxyTune host process used roughly 3 to 4 MB of working set and 9 to 12 MB of private commit after a delayed working-set trim; Soloist accounted for most of the remaining process memory and CPU. These are single-machine samples, not general guarantees. See the constants and comments in `crates/oxytune-core/src/engine.rs` and `src-tauri/src/main.rs` for the startup and trimming behavior.
+
+The release profile keeps `lto = true`, `opt-level = "s"`, `strip = true`, `panic = "abort"`, and `codegen-units = 1` in `Cargo.toml`. The app avoids persistent playlist caches, starts playlist loading and Soloist setup concurrently, and keeps a single shared HTTP client. Soloist is spawned with `DETACHED_PROCESS` so it has no console or `conhost.exe` child. WebView2 child processes exit when the window closes.
+
+## Troubleshooting
+
+### Soloist executable not found or expired
+
+Set `OXYTUNE_SOLOIST_BIN` to the extracted official `soloist.exe`, or pass `--soloist-bin <PATH>`. The executable must be extracted from the archive, not the ZIP itself. Builds expire after 90 days; exit code 10 means the build must be replaced from Spotify's official download page.
+
+### Soloist is not logged in or pairing is needed
+
+The API key is valid but no Spotify Connect session is paired. Start `oxytune play` again, open the Spotify app on the same local network, choose **OxyTune** in the device picker, and start playback once. Pairing requires local network discovery; client isolation on corporate or guest Wi-Fi can block it. Pairing is stored per Soloist data directory.
+
+### Playlist changes are not detected
+
+The default check runs every 90 seconds during playback and at each later track change. With `-v`, look for `Playlist snapshot is unchanged`, `Playlist snapshot changed; reloaded the listing`, or `Playlist changed; merged the listing into the remaining queue`. If the log warns `Playlist synchronization stopped; continuing to play the current queue`, the snapshot check stopped after a quota, authorization, access, or missing-playlist error. Fix the cause and start a new playback session. Transient network errors retry at the next interval.
+
+### OAuth, HTTP 403, 404, or 429
+
+- `INVALID_CLIENT: Invalid redirect URI`: register `http://127.0.0.1:8888/callback` exactly. Do not use `localhost` or a mismatched path or port. A different loopback port works with PKCE when the path matches a registered loopback URI and `OXYTUNE_REDIRECT_URI` is updated.
+- `OXYTUNE_CLIENT_ID is not set`: set the environment variable in the same terminal or pass `--client-id`.
+- `No cached Spotify authorization was found`: run `oxytune login`. Port 8888 must be free for the loopback callback.
+- HTTP 403: check the developer app's User Management allowlist, Premium status of the app owner, the `playlist-read-private` scope, and whether the signed-in account can access the playlist.
+- HTTP 404: check the playlist ID. Spotify-owned editorial playlists can return 404 under the Personal API.
+- HTTP 429 with `QUOTA_EXCEEDED`: the Personal quota shared by the developer account is exhausted. Wait for the quota window; do not retry automatically.
+- Other HTTP 429 responses: OxyTune waits for `Retry-After` (or one second when missing) and retries at most three times.
+- `invalid_grant` on refresh: the refresh token expired, was revoked, or rotated. Run `oxytune login --force`.
+- `invalid_client`: wrong or revoked Client ID. Fix the configuration and retry.
+
+### Playback stops, stalls, or a track is unavailable
+
+Inspect `%APPDATA%\OxyTune\soloist-cache\soloist.log` and rerun with `-v`. Check that the Windows default output device works and is not muted, that the account still has Premium, and that Soloist is the active device. An error event or roughly 10 seconds without a matching `track_changed` marks a track unavailable; the runtime logs `Track is unavailable; skipping it`, restarts Soloist, and moves on.
+
+A console window should not appear. If it does, make sure you launched the current `target\release\OxyTune.exe`, not an older copy. Desktop diagnostics are appended to `%APPDATA%\OxyTune\logs\oxytune.log`.
+
+### Settings, shortcuts, notifications, or resume issues
+
+- A global shortcut conflict is reported in Settings, and the previous shortcut set is restored. Free the conflicting chord in the other application and enable shortcuts again.
+- Media keys use Windows System Media Transport Controls and are separate from the global-shortcut toggle.
+- If no notification appears, check **Track notifications**, Windows notification permissions, and Focus Assist or Do Not Disturb.
+- If launch at login fails, check that the executable path still exists and that policy allows writing `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- Unexpected startup track or position: delete `%APPDATA%\OxyTune\playback-state.json` while the app is stopped. Playlist and connection changes reload the engine paused at 0:00.
+
+## Limitations
+
+- **Soloist is external and expires:** update it from Spotify's official download page; do not redistribute the binary in this repository.
+- **Single playlist:** OxyTune plays one playlist at a time and loads its metadata only in memory.
+- **Immediate-queue behavior:** Soloist can hold only one appended lookahead and cannot remove it selectively. After manual queue edits, the engine overrides a mismatched old lookahead at the next track boundary; the old item stays at its moved position. A short transitional start of the old lookahead can occur.
+- **Resume scope:** only the current track URI, approximate position, playing flag, remembered volume, and shuffle preference persist. Upcoming order, manual queue changes, shuffle history, search state, and sleep timers are in memory only.
+- **Platform scope:** the desktop app is validated on Windows. Installer bundling is disabled (`bundle.active` is false); build the executable as shown above.
+- **Sleep timer:** a duration uses wall-clock time; a track timer counts completions and manual Next only. Timers are cleared by restart, Retry, or engine reload.
+- **Notifications and media keys:** native notification toast appearance and physical media-key presses depend on Windows settings and hardware and were not covered by automated checks.
+- **OxyTune is not affiliated with Spotify.** Spotify, Spotify Soloist, and their names are subject to Spotify's terms.
+
+## Dependencies
+
+The workspace pins its dependencies in `Cargo.toml` and `Cargo.lock`. Main direct crates include `rspotify` 0.16.1, `reqwest` 0.12.28, `tokio` 1.54.2, `tokio-tungstenite` 0.28.0, `rand` 0.8.5, `serde` 1.0.230, `serde_json` 1.0.157, `tracing` 0.1.45, and `url` 2.5.9. The CLI adds `clap` 4.6.10, `anyhow` 1.0.105, and `webbrowser` 1.2.8. The desktop app uses Tauri 2.13.1 with its global-shortcut, notification, single-instance, and autostart plugins, plus `souvlaki` 0.9.3 for Windows media controls. Official Spotify Soloist is an external dependency, not a crate and not bundled.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

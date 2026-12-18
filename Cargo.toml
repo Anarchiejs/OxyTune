@@ -1,0 +1,37 @@
+[workspace]
+members = ["crates/oxytune-core", "crates/oxytune-cli", "src-tauri"]
+default-members = ["crates/oxytune-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+authors = ["OxyTune contributors"]
+
+[workspace.dependencies]
+anyhow = "=1.0.105"
+async-trait = "=0.1.92"
+clap = { version = "=4.6.10", features = ["derive", "env"] }
+directories = "=6.0.0"
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
+rand = "=0.8.5"
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "native-tls"] }
+rspotify = { version = "=0.16.1", default-features = false, features = ["client-reqwest", "reqwest-native-tls"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "sync", "process"] }
+tokio-tungstenite = "=0.28.0"
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
+url = "=2.5.9"
+webbrowser = "=1.2.8"
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true
+panic = "abort"
+codegen-units = 1

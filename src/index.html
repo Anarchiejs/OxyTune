@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>OxyTune</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="app" aria-label="OxyTune player">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+              <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.2" />
+              <path d="M10 8.2 16 12l-6 3.8Z" fill="currentColor" />
+            </svg>
+          </span>
+          <span>OxyTune</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="shuffle-toggle" class="top-icon-button shuffle-toggle" type="button"
+            aria-label="Shuffle playback" aria-pressed="true" title="Shuffle on: click to play in playlist order" disabled>
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+              <path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"
+                fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="shuffle-check" aria-hidden="true">
+              <svg viewBox="0 0 12 12" width="9" height="9">
+                <path d="M2.3 6.2 4.8 8.7 9.8 3.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+          </button>
+          <button id="search-open" class="top-icon-button" type="button" aria-label="Search playlist" title="Search playlist" disabled>
+            <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+              <circle cx="10.8" cy="10.8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.9" />
+              <path d="m15.5 15.5 4.4 4.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button id="queue-open" class="top-icon-button" type="button" aria-label="Up next" title="Up next" disabled>
+            <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+              <path d="M4 6.5h11M4 12h11M4 17.5h7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+              <path d="M17.5 13.5v6.2M14.7 17.4l2.8-2.8 2.8 2.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="sleep-open" class="top-icon-button sleep-toggle" type="button" aria-label="Sleep timer" title="Sleep timer" disabled>
+            <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+              <circle cx="12" cy="13" r="7.2" fill="none" stroke="currentColor" stroke-width="1.8" />
+              <path d="M12 9v4.3l2.8 1.7M9.5 3.5h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sleep-active-dot" aria-hidden="true"></span>
+          </button>
+          <button id="settings-open" class="top-icon-button" type="button" aria-label="Settings" title="Settings">
+            <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+              <path d="M4 7h9M18.5 7H20M4 12h1.5M11 12h9M4 17h9M18.5 17H20"
+                fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              <circle cx="15.5" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.8" />
+              <circle cx="8" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.8" />
+              <circle cx="15.5" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.8" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <section class="art-shell" aria-label="Album cover">
+        <div class="art-frame" id="art-frame">
+          <img id="cover" alt="" draggable="false" hidden />
+          <div class="art-placeholder" id="art-placeholder" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="58" height="58">
+              <circle cx="32" cy="32" r="27" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".5" />
+              <circle cx="32" cy="32" r="17" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".35" />
+              <path d="M27 21.5 46 32 27 42.5Z" fill="currentColor" opacity=".9" />
+            </svg>
+          </div>
+          <div class="art-shine" aria-hidden="true"></div>
+        </div>
+      </section>
+
+      <section class="now-playing" aria-live="polite">
+        <h1 id="title">Preparing OxyTune…</h1>
+        <p id="artist" class="artist">&nbsp;</p>
+        <p id="album" class="album">&nbsp;</p>
+      </section>
+
+      <section class="timeline" aria-label="Playback progress">
+        <input id="progress" class="slider progress" type="range" min="0" max="1" step="1" value="0"
+          aria-label="Seek in track" disabled />
+        <div class="times">
+          <time id="elapsed">0:00</time>
+          <time id="remaining">0:00</time>
+        </div>
+      </section>
+
+      <section class="transport" aria-label="Playback controls">
+        <button id="previous" class="icon-button" type="button" aria-label="Previous track" title="Previous track" disabled>
+          <svg viewBox="0 0 24 24" width="23" height="23" aria-hidden="true">
+            <path d="M6.5 5.5v13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+            <path d="M18.5 6.4v11.2L9.7 12Z" fill="currentColor" />
+          </svg>
+        </button>
+        <button id="play-pause" class="play-button" type="button" aria-label="Play" title="Play" disabled>
+          <svg id="play-icon" viewBox="0 0 24 24" width="28" height="28" aria-hidden="true">
+            <path d="M8 5.2v13.6L19 12Z" fill="currentColor" />
+          </svg>
+          <svg id="pause-icon" viewBox="0 0 24 24" width="28" height="28" aria-hidden="true" hidden>
+            <rect x="6.4" y="5.3" width="4.2" height="13.4" rx="1.2" fill="currentColor" />
+            <rect x="13.4" y="5.3" width="4.2" height="13.4" rx="1.2" fill="currentColor" />
+          </svg>
+          <span class="spinner" id="play-spinner" aria-hidden="true" hidden></span>
+        </button>
+        <button id="next" class="icon-button" type="button" aria-label="Next track" title="Next track" disabled>
+          <svg viewBox="0 0 24 24" width="23" height="23" aria-hidden="true">
+            <path d="M17.5 5.5v13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+            <path d="M5.5 6.4v11.2L14.3 12Z" fill="currentColor" />
+          </svg>
+        </button>
+      </section>
+
+      <section class="volume-row" aria-label="Volume">
+        <button id="mute" class="volume-icon" type="button" aria-label="Mute or restore volume" title="Mute or restore volume">
+          <svg id="volume-on" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M4 9.4h3.2L12 5.6v12.8l-4.8-3.8H4Z" fill="currentColor" />
+            <path d="M15.2 9.2a4 4 0 0 1 0 5.6M17.7 6.8a7.5 7.5 0 0 1 0 10.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <svg id="volume-off" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" hidden>
+            <path d="M4 9.4h3.2L12 5.6v12.8l-4.8-3.8H4Z" fill="currentColor" />
+            <path d="m16 9.4 5 5.2m0-5.2-5 5.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+        </button>
+        <input id="volume" class="slider volume" type="range" min="0" max="100" step="1" value="40"
+          aria-label="Volume" />
+        <span id="volume-value" class="volume-value">40</span>
+      </section>
+
+      <div id="action-message" class="action-message" role="status" aria-live="polite" hidden></div>
+
+      <section id="settings-panel" class="settings-panel" role="dialog" aria-modal="true"
+        aria-labelledby="settings-title" hidden>
+        <header class="settings-header">
+          <button id="settings-close" class="top-icon-button" type="button" aria-label="Close settings" title="Close settings">
+            <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+              <path d="M14.5 5.5 8 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <h2 id="settings-title">Settings</h2>
+          <span class="settings-header-spacer" aria-hidden="true"></span>
+        </header>
+        <form id="settings-form" class="settings-form" novalidate>
+          <div class="settings-scroll">
+            <section class="settings-section">
+              <h3>Playlist</h3>
+              <label class="field">
+                <span class="field-label">Spotify playlist ID, URI, or URL</span>
+                <input id="setting-playlist" name="playlist" type="text" autocomplete="off" spellcheck="false"
+                  placeholder="Playlist ID or https://open.spotify.com/playlist/…" required />
+              </label>
+              <div class="playlist-picker-launch">
+                <button id="browse-playlists" class="secondary-button browse-button" type="button">
+                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                    <path d="M4 6h16M4 12h16M4 18h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                    <path d="M18 15.5v4M16 17.5h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                  </svg>
+                  Choose from my playlists
+                </button>
+                <span id="selected-playlist-label" class="selected-playlist-label" hidden></span>
+              </div>
+              <p class="field-hint">OxyTune keeps this one playlist in sync. Changing it reloads the playback engine.</p>
+            </section>
+
+            <section class="settings-section">
+              <h3>Playback &amp; behavior</h3>
+              <label class="toggle-row">
+                <span><strong>Resume playback on launch</strong><small>Continue the last playing track and position after OxyTune starts.</small></span>
+                <input id="setting-resume" type="checkbox" class="toggle-input" />
+                <span class="toggle-track" aria-hidden="true"></span>
+              </label>
+              <label class="toggle-row">
+                <span><strong>Remember volume</strong><small>Restore the output level from the previous session.</small></span>
+                <input id="setting-remember-volume" type="checkbox" class="toggle-input" />
+                <span class="toggle-track" aria-hidden="true"></span>
+              </label>
+              <label class="toggle-row">
+                <span><strong>Track notifications</strong><small>Show a discreet notification when a new track starts playing.</small></span>
+                <input id="setting-notifications" type="checkbox" class="toggle-input" />
+                <span class="toggle-track" aria-hidden="true"></span>
+              </label>
+              <label class="toggle-row">
+                <span><strong>Open window on launch</strong><small>Show the player window immediately when OxyTune starts.</small></span>
+                <input id="setting-open-window" type="checkbox" class="toggle-input" />
+                <span class="toggle-track" aria-hidden="true"></span>
+              </label>
+              <label class="toggle-row">
+                <span><strong>Launch at login</strong><small>Start the tray-resident player when you sign in to Windows.</small></span>
+                <input id="setting-launch-login" type="checkbox" class="toggle-input" />
+                <span class="toggle-track" aria-hidden="true"></span>
+              </label>
+            </section>
+
+            <section class="settings-section">
+              <h3>Global shortcuts</h3>
+              <label class="toggle-row">
+                <span><strong>Enable global shortcuts</strong><small>Works while OxyTune is in the tray or another app is focused.</small></span>
+                <input id="setting-shortcuts" type="checkbox" class="toggle-input" />
+                <span class="toggle-track" aria-hidden="true"></span>
+              </label>
+              <dl class="shortcut-list">
+                <div><dt><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>Space</kbd></dt><dd>Play / Pause</dd></div>
+                <div><dt><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>←</kbd></dt><dd>Previous track</dd></div>
+                <div><dt><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>→</kbd></dt><dd>Next track</dd></div>
+                <div><dt><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>S</kbd></dt><dd>Shuffle on / off</dd></div>
+              </dl>
+              <p class="field-hint">Media keys on your keyboard or headset use the system media controls separately and remain active.</p>
+            </section>
+
+            <section class="settings-section">
+              <h3>Playlist sync</h3>
+              <label class="field">
+                <span class="field-label">Check the playlist snapshot every</span>
+                <div class="number-input"><input id="setting-sync-interval" type="number" min="1" max="3600" step="1" inputmode="numeric" required /><span>seconds</span></div>
+              </label>
+              <p class="field-hint">The snapshot is also checked on every track change. 90 seconds is the default.</p>
+            </section>
+
+            <section class="settings-section">
+              <h3>Connection</h3>
+              <label class="field">
+                <span class="field-label">Spotify Client ID</span>
+                <input id="setting-client-id" type="text" autocomplete="off" spellcheck="false" required />
+              </label>
+              <label class="field">
+                <span class="field-label">OAuth redirect URI</span>
+                <input id="setting-redirect-uri" type="text" autocomplete="off" spellcheck="false" required />
+              </label>
+              <label class="field">
+                <span class="field-label">Spotify Soloist executable</span>
+                <input id="setting-soloist-bin" type="text" autocomplete="off" spellcheck="false" required />
+              </label>
+              <p class="field-hint">Tokens and the Soloist API key are never shown here. Changing connection settings reloads the engine.</p>
+            </section>
+          </div>
+          <footer class="settings-footer">
+            <p id="settings-error" class="settings-error" role="alert" hidden></p>
+            <div class="settings-actions">
+              <button id="settings-cancel" class="secondary-button" type="button">Cancel</button>
+              <button id="settings-save" class="primary-button" type="submit">Save changes</button>
+            </div>
+          </footer>
+        </form>
+
+        <section id="playlist-picker" class="playlist-picker" role="dialog" aria-modal="true"
+          aria-labelledby="playlist-picker-title" hidden>
+          <header class="settings-header">
+            <button id="playlist-picker-close" class="top-icon-button" type="button" aria-label="Back to settings" title="Back to settings">
+              <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+                <path d="M14.5 5.5 8 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <h2 id="playlist-picker-title">Choose a playlist</h2>
+            <button id="playlist-picker-refresh" class="top-icon-button" type="button" aria-label="Refresh playlists" title="Refresh playlists">
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <path d="M20 11a8 8 0 0 0-14.5-4M4 4v4h4M4 13a8 8 0 0 0 14.5 4M20 20v-4h-4"
+                  fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </header>
+          <div class="playlist-picker-body">
+            <label class="playlist-search">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <circle cx="10.8" cy="10.8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.9" />
+                <path d="m15.5 15.5 4.4 4.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+              </svg>
+              <input id="playlist-picker-search" type="search" placeholder="Search your playlists" aria-label="Search your playlists"
+                autocomplete="off" spellcheck="false" />
+            </label>
+            <p id="playlist-picker-status" class="playlist-picker-status" role="status" aria-live="polite"></p>
+            <div id="playlist-picker-error" class="playlist-picker-error" role="alert" hidden>
+              <p id="playlist-picker-error-text"></p>
+              <button id="playlist-picker-retry" class="secondary-button" type="button">Retry</button>
+            </div>
+            <ul id="playlist-picker-list" class="playlist-picker-list" aria-label="Your playlists"></ul>
+          </div>
+        </section>
+      </section>
+
+      <section id="queue-panel" class="side-panel" role="dialog" aria-modal="true" aria-labelledby="queue-title" hidden>
+        <header class="settings-header">
+          <button id="queue-close" class="top-icon-button" type="button" aria-label="Back to player" title="Back to player">
+            <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+              <path d="M14.5 5.5 8 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <h2 id="queue-title">Up next</h2>
+          <span class="settings-header-spacer" aria-hidden="true"></span>
+        </header>
+        <div class="side-panel-body">
+          <div class="queue-now">
+            <span class="queue-now-label">Now playing</span>
+            <strong id="queue-now-title">Nothing playing</strong>
+            <small id="queue-now-artist"></small>
+          </div>
+          <div class="queue-heading"><span>Upcoming</span><span id="queue-count" class="queue-count"></span></div>
+          <p id="queue-status" class="side-status" role="status" aria-live="polite"></p>
+          <p id="queue-error" class="side-error" role="alert" hidden></p>
+          <ul id="queue-list" class="queue-list" aria-label="Upcoming tracks"></ul>
+          <p class="field-hint queue-hint">Tap a track to play it now. <strong>Next</strong> moves it right after the current track; the arrows reorder the upcoming queue.</p>
+        </div>
+      </section>
+
+      <section id="search-panel" class="side-panel" role="dialog" aria-modal="true" aria-labelledby="search-title" hidden>
+        <header class="settings-header">
+          <button id="search-close" class="top-icon-button" type="button" aria-label="Back to player" title="Back to player">
+            <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+              <path d="M14.5 5.5 8 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <h2 id="search-title">Search playlist</h2>
+          <span class="settings-header-spacer" aria-hidden="true"></span>
+        </header>
+        <div class="side-panel-body">
+          <label class="playlist-search">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <circle cx="10.8" cy="10.8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.9" />
+              <path d="m15.5 15.5 4.4 4.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+            </svg>
+            <input id="playlist-search" type="search" placeholder="Search title, artist, or album" aria-label="Search this playlist"
+              autocomplete="off" spellcheck="false" />
+          </label>
+          <p id="search-notice" class="search-notice" role="status" aria-live="polite" hidden></p>
+          <p id="search-status" class="side-status" role="status" aria-live="polite"></p>
+          <p id="search-error" class="side-error" role="alert" hidden></p>
+          <ul id="search-results" class="search-results" aria-label="Playlist search results"></ul>
+        </div>
+      </section>
+
+      <section id="sleep-panel" class="side-panel" role="dialog" aria-modal="true" aria-labelledby="sleep-title" hidden>
+        <header class="settings-header">
+          <button id="sleep-close" class="top-icon-button" type="button" aria-label="Back to player" title="Back to player">
+            <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+              <path d="M14.5 5.5 8 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <h2 id="sleep-title">Sleep timer</h2>
+          <span class="settings-header-spacer" aria-hidden="true"></span>
+        </header>
+        <div class="side-panel-body">
+          <p id="sleep-status" class="sleep-summary" role="status" aria-live="polite">No sleep timer is active.</p>
+          <section class="sleep-block">
+            <h3>Pause after a duration</h3>
+            <div class="sleep-presets">
+              <button class="secondary-button sleep-preset" type="button" data-minutes="15">15 min</button>
+              <button class="secondary-button sleep-preset" type="button" data-minutes="30">30 min</button>
+              <button class="secondary-button sleep-preset" type="button" data-minutes="45">45 min</button>
+              <button class="secondary-button sleep-preset" type="button" data-minutes="60">60 min</button>
+            </div>
+            <div class="sleep-custom-row">
+              <label class="sleep-input-wrap" for="sleep-minutes">
+                <input id="sleep-minutes" type="number" min="1" max="1440" step="1" inputmode="numeric" placeholder="Custom" />
+                <span>minutes</span>
+              </label>
+              <button id="sleep-set-minutes" class="secondary-button" type="button">Set timer</button>
+            </div>
+          </section>
+          <section class="sleep-block">
+            <h3>Pause after tracks</h3>
+            <div class="sleep-custom-row">
+              <label class="sleep-input-wrap" for="sleep-tracks">
+                <input id="sleep-tracks" type="number" min="1" max="99" step="1" inputmode="numeric" placeholder="Tracks" />
+                <span>tracks</span>
+              </label>
+              <button id="sleep-set-tracks" class="secondary-button" type="button">Set timer</button>
+            </div>
+            <p class="field-hint">The current track counts as the first. Each completed track or manual Next counts; Previous and direct jumps do not.</p>
+          </section>
+          <button id="sleep-cancel" class="secondary-button sleep-cancel" type="button" hidden>Turn off timer</button>
+          <p id="sleep-error" class="side-error" role="alert" hidden></p>
+        </div>
+      </section>
+
+      <div id="overlay" class="overlay" role="status">
+        <div class="overlay-card">
+          <div id="overlay-spinner" class="spinner large" aria-hidden="true"></div>
+          <h2 id="overlay-title">Starting OxyTune…</h2>
+          <p id="overlay-text">Connecting to Spotify and preparing your playlist.</p>
+          <div class="overlay-actions">
+            <button id="retry" class="retry-button" type="button" hidden>Retry</button>
+            <button id="overlay-settings" class="secondary-button overlay-settings" type="button" hidden>Settings</button>
+          </div>
+        </div>
+      </div>
+    </main>
+    <canvas id="palette-canvas" width="32" height="32" hidden></canvas>
+    <script src="app.js" defer></script>
+  </body>
+</html>

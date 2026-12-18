@@ -1,0 +1,22 @@
+[package]
+name = "oxytune-cli"
+description = "Command-line prototype for OxyTune: authenticate, load one playlist, and play it shuffled."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "oxytune"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+oxytune-core = { path = "../oxytune-core" }
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+webbrowser.workspace = true

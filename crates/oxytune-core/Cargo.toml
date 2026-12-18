@@ -1,0 +1,27 @@
+[package]
+name = "oxytune-core"
+description = "UI-independent authentication, playlist loading, shuffle queue, and playback core for OxyTune."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+directories.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rspotify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+tokio = { workspace = true, features = ["test-util"] }
