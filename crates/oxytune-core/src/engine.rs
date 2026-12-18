@@ -959,10 +959,10 @@ impl ConnectedEngine {
     }
 
     fn handle_set_shuffle(&mut self, enabled: bool) -> Result<(), String> {
-        // Keep any Soloist lookahead first: it has already been queued and
-        // will play at the current track's boundary regardless of this change.
-        self.queue
-            .set_shuffle(enabled, &mut self.rng, self.expected_next_uri.as_deref());
+        // Rebuild the upcoming order exactly for the selected mode. If Soloist
+        // has already queued an old lookahead, the boundary handler switches
+        // to the new front track and keeps the old one at its new queue position.
+        self.queue.set_shuffle(enabled, &mut self.rng);
         self.state.shuffle_enabled = self.queue.shuffle_enabled();
         self.publish();
         Ok(())

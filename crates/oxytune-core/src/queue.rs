@@ -243,17 +243,11 @@ impl ShuffledQueue {
     /// Switches between shuffled and playlist-order playback without stopping
     /// the current track.
     ///
-    /// The current track stays current. If `pinned_next_uri` is supplied (a
-    /// lookahead already queued in Soloist), that entry stays first in the
-    /// upcoming order so the backend does not skip it at the track boundary.
-    /// The rest of the new cycle is shuffled or in playlist order according
-    /// to `enabled`. History is cleared because this starts a fresh cycle.
-    pub fn set_shuffle<R: Rng + ?Sized>(
-        &mut self,
-        enabled: bool,
-        rng: &mut R,
-        pinned_next_uri: Option<&str>,
-    ) {
+    /// The current track stays current. The rest of the upcoming queue is
+    /// rebuilt from the playlist: in playlist order when shuffle is disabled,
+    /// or in a fresh random order when it is enabled. History is cleared
+    /// because this starts a fresh cycle.
+    pub fn set_shuffle<R: Rng + ?Sized>(&mut self, enabled: bool, rng: &mut R) {
         if self.shuffle == enabled {
             return;
         }
@@ -281,54 +275,29 @@ impl ShuffledQueue {
             if enabled {
                 order.shuffle(rng);
             }
-            if let Some(uri) = pinned_next_uri {
-                if let Some(index) = order.iter().position(|track| track.uri == uri) {
-                    let pinned = order.remove(index);
-                    order.insert(0, pinned);
-                }
-            }
             self.install_upcoming_cycle(order);
             return;
         };
 
-        let pinned_index = pinned_next_uri.and_then(|uri| {
-            (current_index + 1..len)
-                .chain(0..current_index)
-                .find(|&index| self.tracks[index].uri == uri)
-        });
         let natural_rest: Vec<PlaylistTrack> = (0..len)
             .cycle()
             .skip(current_index + 1)
             .take(len - 1)
             .map(|index| self.tracks[index].clone())
             .collect();
-        let mut rest: Vec<PlaylistTrack> = if enabled {
-            let mut rest: Vec<PlaylistTrack> = self
-                .tracks
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| *index != current_index && Some(*index) != pinned_index)
-                .map(|(_, track)| track.clone())
-                .collect();
+        let mut rest = if enabled {
+            let mut rest = natural_rest.clone();
             rest.shuffle(rng);
+            if rest.len() > 1 && rest == natural_rest {
+                rest.rotate_left(1);
+            }
             rest
         } else {
             natural_rest
-                .iter()
-                .enumerate()
-                .filter(|(offset, _)| {
-                    let natural_index = (current_index + 1 + offset) % len;
-                    Some(natural_index) != pinned_index
-                })
-                .map(|(_, track)| track.clone())
-                .collect()
         };
 
         let mut order = Vec::with_capacity(len);
         order.push(current);
-        if let Some(index) = pinned_index {
-            order.push(self.tracks[index].clone());
-        }
         order.append(&mut rest);
         self.install_cycle(order);
     }
@@ -1287,47 +1256,45 @@ mod tests {
     }
 
     #[test]
-    fn toggling_shuffle_keeps_current_and_the_preloaded_next_track() {
+    fn toggling_shuffle_rebuilds_ordered_then_fresh_shuffled_queue() {
         let tracks = playlist();
         let mut rng = StdRng::seed_from_u64(2026);
         let mut queue = ShuffledQueue::new(tracks.clone(), &mut rng);
         let current_id = queue.next(&mut rng).unwrap().track.id;
-        let pinned_uri = queue.peek_next(&mut rng).unwrap().track.uri.clone();
-        let pinned_id = queue.peek_next(&mut rng).unwrap().track.id.clone();
         let current_index = tracks
             .iter()
             .position(|track| track.id == current_id)
             .unwrap();
-        let pinned_index = tracks
-            .iter()
-            .position(|track| track.uri == pinned_uri)
-            .unwrap();
+        let expected_ordered: Vec<String> = (0..tracks.len())
+            .cycle()
+            .skip(current_index + 1)
+            .take(tracks.len() - 1)
+            .map(|index| tracks[index].id.clone())
+            .collect();
 
-        queue.set_shuffle(false, &mut rng, Some(&pinned_uri));
+        queue.set_shuffle(false, &mut rng);
         assert!(!queue.shuffle_enabled());
         assert_eq!(queue.current().unwrap().track.id, current_id);
-        let mut expected = vec![pinned_id.clone()];
-        for step in 1..tracks.len() {
-            let index = (current_index + step) % tracks.len();
-            if index != pinned_index {
-                expected.push(tracks[index].id.clone());
-            }
-        }
         let ordered: Vec<String> = queue
             .upcoming
             .iter()
             .map(|entry| entry.track.id.clone())
             .collect();
-        assert_eq!(ordered, expected);
+        assert_eq!(ordered, expected_ordered);
 
-        queue.set_shuffle(true, &mut rng, None);
+        queue.set_shuffle(true, &mut rng);
         assert!(queue.shuffle_enabled());
         assert_eq!(queue.current().unwrap().track.id, current_id);
-        let mut shuffled: Vec<String> = queue
+        let first_shuffled: Vec<String> = queue
             .upcoming
             .iter()
             .map(|entry| entry.track.id.clone())
             .collect();
+        let mut shuffled = first_shuffled.clone();
+        assert_ne!(
+            shuffled, expected_ordered,
+            "enabling shuffle must rebuild the upcoming queue"
+        );
         shuffled.sort_unstable();
         let mut expected_rest: Vec<String> = tracks
             .iter()
@@ -1336,6 +1303,32 @@ mod tests {
             .collect();
         expected_rest.sort_unstable();
         assert_eq!(shuffled, expected_rest);
+
+        queue.set_shuffle(false, &mut rng);
+        let ordered_again: Vec<String> = queue
+            .upcoming
+            .iter()
+            .map(|entry| entry.track.id.clone())
+            .collect();
+        assert_eq!(ordered_again, expected_ordered);
+
+        queue.set_shuffle(true, &mut rng);
+        let second_shuffled: Vec<String> = queue
+            .upcoming
+            .iter()
+            .map(|entry| entry.track.id.clone())
+            .collect();
+        let mut shuffled_again = second_shuffled.clone();
+        assert_ne!(
+            shuffled_again, expected_ordered,
+            "each shuffle enable must rebuild the upcoming queue"
+        );
+        assert_ne!(
+            second_shuffled, first_shuffled,
+            "each shuffle enable must create a new random order"
+        );
+        shuffled_again.sort_unstable();
+        assert_eq!(shuffled_again, expected_rest);
     }
 
     #[test]
@@ -1409,13 +1402,12 @@ mod tests {
         let _ = queue.next(&mut rng).unwrap();
         let _ = queue.next(&mut rng).unwrap();
         let current_id = queue.current().unwrap().track.id.clone();
-        let pinned_uri = queue.peek_next(&mut rng).unwrap().track.uri.clone();
         let index = tracks
             .iter()
             .position(|track| track.id == current_id)
             .unwrap();
 
-        queue.set_shuffle(false, &mut rng, Some(&pinned_uri));
+        queue.set_shuffle(false, &mut rng);
         assert_eq!(queue.current().unwrap().track.id, current_id);
         assert_eq!(queue.history_len(), 0, "no shuffled back history survives");
         for step in 1..=tracks.len() + 1 {
@@ -1435,7 +1427,7 @@ mod tests {
         let _ = queue.next(&mut rng).unwrap();
         let _ = queue.next(&mut rng).unwrap();
         let current_id = queue.current().unwrap().track.id.clone();
-        queue.set_shuffle(true, &mut rng, None);
+        queue.set_shuffle(true, &mut rng);
         assert_eq!(queue.current().unwrap().track.id, current_id);
         assert_eq!(queue.history_len(), 0);
         assert!(queue.previous().is_none());
