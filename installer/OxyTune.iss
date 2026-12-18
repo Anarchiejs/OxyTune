@@ -2,7 +2,7 @@
 ; Build with Inno Setup 6: ISCC.exe installer\OxyTune.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.1"
 #endif
 
 #define MyAppName "OxyTune"
@@ -42,9 +42,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ArchiveExtraction=full
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion=0.1.0.0
-VersionInfoProductVersion=0.1.0
-VersionInfoProductTextVersion=0.1.0
+VersionInfoVersion={#MyAppVersion}.0
+VersionInfoProductVersion={#MyAppVersion}
+VersionInfoProductTextVersion={#MyAppVersion}
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
 VersionInfoOriginalFileName=OxyTune-Setup-{#MyAppVersion}.exe

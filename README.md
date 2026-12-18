@@ -16,7 +16,7 @@ This is the current OxyTune window, shown with demo data. The compact layout and
 
 ### Option 1: Standard Windows installer (recommended)
 
-Download `OxyTune-Setup-0.1.0.exe` from the [v0.1.0 release](https://github.com/Anarchiejs/OxyTune/releases/tag/v0.1.0) and run it.
+Download `OxyTune-Setup-0.1.1.exe` from the [v0.1.1 release](https://github.com/Anarchiejs/OxyTune/releases/tag/v0.1.1) and run it.
 
 The setup wizard lets you choose the install folder, install for all users or only for you, and accept the MIT license. It creates OxyTune shortcuts on the Desktop and in the Start Menu. At the end, keep **Run OxyTune setup now** checked. A PowerShell window opens and guides you through the Spotify Developer Dashboard, the Soloist API key, Client ID, browser sign-in, playlist, and Soloist pairing. You can reopen this setup later from the **OxyTune Setup** Start Menu shortcut.
 
@@ -185,7 +185,7 @@ To build the single-file Windows installer, install Inno Setup 6 and run:
 .\scripts\build-installer.ps1
 ```
 
-The output is `dist\OxyTune-Setup-0.1.0.exe`. The script stages the desktop and CLI executables separately because their names collide on case-insensitive Windows file systems. The installed CLI is placed in `cli\oxytune.exe`.
+The output is `dist\OxyTune-Setup-0.1.1.exe`. The script stages the desktop and CLI executables separately because their names collide on case-insensitive Windows file systems. The installed CLI is placed in `cli\oxytune.exe`.
 
 ### Configuration
 
