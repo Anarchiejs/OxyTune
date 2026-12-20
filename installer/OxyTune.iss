@@ -2,7 +2,7 @@
 ; Build with Inno Setup 6: ISCC.exe installer\OxyTune.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.2"
+  #define MyAppVersion "0.3.3"
 #endif
 
 #define MyAppName "OxyTune"
