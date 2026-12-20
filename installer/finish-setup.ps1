@@ -1,5 +1,6 @@
 param(
-    [string]$AppDir = $PSScriptRoot
+    [string]$AppDir = $PSScriptRoot,
+    [switch]$ExtractSoloistOnly
 )
 
 $ErrorActionPreference = "Continue"
@@ -109,6 +110,12 @@ function Ensure-Soloist([string]$PreferredPath) {
 try {
     if (-not (Test-Path -LiteralPath (Join-Path $AppDir "OxyTune.exe"))) {
         throw "OxyTune.exe was not found in $AppDir. Reinstall OxyTune and run this setup again."
+    }
+
+    if ($ExtractSoloistOnly) {
+        $soloistExe = Join-Path $AppDir "soloist\soloist.exe"
+        $null = Ensure-Soloist $soloistExe
+        exit 0
     }
 
     $Host.UI.RawUI.WindowTitle = "OxyTune Setup"

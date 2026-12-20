@@ -1937,7 +1937,6 @@
       immersive = on;
       app.dataset.immersive = String(on);
       artFrame.setAttribute("aria-label", on ? "Close immersive view" : "Open immersive view");
-      artFrame.title = on ? "Close immersive view (F or Esc)" : "Immersive view (F)";
       syncPanelsUi();
       resetTilt();
       if (on) scheduleIdle();

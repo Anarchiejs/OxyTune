@@ -2,7 +2,7 @@
 ; Build with Inno Setup 6: ISCC.exe installer\OxyTune.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.1"
+  #define MyAppVersion "0.3.1"
 #endif
 
 #define MyAppName "OxyTune"
@@ -71,4 +71,5 @@ Name: "{autoprograms}\{#MyAppName}\Uninstall {#MyAppName}"; Filename: "{uninstal
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\finish-setup.ps1"" -AppDir ""{app}"" -ExtractSoloistOnly"; WorkingDir: "{app}"; StatusMsg: "Verifying Spotify Soloist..."; Flags: runhidden waituntilterminated
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\finish-setup.ps1"" -AppDir ""{app}"""; WorkingDir: "{app}"; Description: "Run OxyTune setup now"; StatusMsg: "Starting OxyTune setup..."; Flags: postinstall nowait skipifsilent

@@ -2818,7 +2818,7 @@ dependencies = [
 
 [[package]]
 name = "oxytune-app"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "oxytune-core",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "oxytune-cli"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "oxytune-core"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "directories",
