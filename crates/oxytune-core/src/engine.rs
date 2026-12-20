@@ -481,16 +481,18 @@ enum ExternalChange {
 }
 
 /// Classifies an unrequested track change using the queue Spotify reported
-/// before it. A change to the queue's front is a natural advance: a track
-/// added to the queue by another app is followed, anything else (context or
-/// autoplay) hands playback back to OxyTune. A track that was not next was
-/// picked on purpose in another app, unless the previous track was just
-/// ending and Spotify's queue is unknown.
+/// before it. A change to the queue's front is a natural advance only when
+/// the previous track is finishing: a track added to the queue by another app
+/// is followed, anything else (context or autoplay) hands playback back to
+/// OxyTune. Mid-track, the same front entry is a pick in another app — for
+/// example tapping a song in the OxyTune playlist on a phone — and is
+/// followed. A track that was not next was picked on purpose, unless the
+/// previous track was just ending and Spotify's queue is unknown.
 fn classify_external_change(
     uri: &str,
     upcoming: &[QueueEntry],
     earlier_upcoming: Option<&[QueueEntry]>,
-    near_end: bool,
+    finishing: bool,
 ) -> ExternalChange {
     let front = upcoming
         .first()
@@ -502,8 +504,9 @@ fn classify_external_change(
         });
     match front {
         Some(entry) if entry.is_user_queued() => ExternalChange::Follow { natural: true },
-        Some(_) => ExternalChange::ResumePlaylist,
-        None if near_end && upcoming.is_empty() => ExternalChange::ResumePlaylist,
+        Some(_) if finishing => ExternalChange::ResumePlaylist,
+        Some(_) => ExternalChange::Follow { natural: false },
+        None if finishing && upcoming.is_empty() => ExternalChange::ResumePlaylist,
         None => ExternalChange::Follow { natural: false },
     }
 }
@@ -1188,6 +1191,19 @@ impl ConnectedEngine {
         track.duration_ms > 0
             && matches!(self.state.status.as_str(), "playing" | "buffering")
             && self.projected_position_ms() + NEAR_END_MS >= track.duration_ms
+    }
+
+    /// Whether the current track is ending, including the idle gap after it
+    /// finishes. Mid-track, a jump to Spotify's next context item is a pick
+    /// from another app rather than an automatic continuation.
+    fn track_is_finishing(&self) -> bool {
+        if self.near_track_end() || self.soloist_status == "idle" {
+            return true;
+        }
+        let Some(track) = &self.state.track else {
+            return false;
+        };
+        track.duration_ms > 0 && self.projected_position_ms() + NEAR_END_MS >= track.duration_ms
     }
 
     /// Persists the small last-playback/volume session: immediately on track
@@ -2016,14 +2032,18 @@ impl ConnectedEngine {
         }
         if playing {
             // Another Spotify app chose what plays on this device (for example
-            // a phone switching its playback to OxyTune).
+            // a phone switching its playback to OxyTune). Classify it the same
+            // way as track_changed: a mid-track pick is followed, a context
+            // continuation at the end of the track returns to the playlist.
             self.soloist_status = status;
-            self.follow_external(uri, item, Some(position), false)
-                .await?;
-            return Ok(());
+            return self
+                .handle_unrequested_track(uri, item, Some(position))
+                .await;
         }
         // Paused or idle on another item: keep OxyTune's prepared track.
-        self.soloist_uri = Some(uri);
+        // Do not adopt the other URI as current: a following track_changed
+        // would then look like a duplicate and the first play from a phone
+        // would be ignored.
         self.soloist_status = status;
         self.publish();
         Ok(())
@@ -2280,6 +2300,18 @@ impl ConnectedEngine {
             return Ok(());
         }
 
+        self.handle_unrequested_track(uri, item, None).await
+    }
+
+    /// Reacts to a track OxyTune did not request: follow a pick or a queued
+    /// entry from another Spotify app, or resume the playlist when Spotify
+    /// continues its own context at the end of the current track.
+    async fn handle_unrequested_track(
+        &mut self,
+        uri: String,
+        item: Option<SoloistItem>,
+        position: Option<PlaybackPosition>,
+    ) -> Result<(), String> {
         if self.expected_next_uri.as_deref() == Some(uri.as_str()) {
             // OxyTune's lookahead was reached; it has left Spotify's queue.
             self.expected_next_uri = None;
@@ -2319,31 +2351,42 @@ impl ConnectedEngine {
         // track is a new playback, though (for example a stale lookahead of
         // the track that was playing).
         if self.soloist_uri.as_deref() == Some(uri.as_str())
-            && !self.near_track_end()
+            && self.displayed_uri() == Some(uri.as_str())
+            && !self.track_is_finishing()
             && !self.queue_front_is(&uri)
         {
             return Ok(());
         }
 
         if let Some(index) = self.stale_queued.iter().position(|stale| *stale == uri) {
-            // An earlier OxyTune lookahead, left behind by a manual jump,
-            // reached playback: continue with the queue's actual next track.
+            if self.track_is_finishing() {
+                // An earlier OxyTune lookahead, left behind by a manual jump,
+                // reached playback: continue with the queue's actual next track.
+                self.stale_queued.remove(index);
+                return self.advance_playlist().await;
+            }
+            // Mid-track, the other app started this URI on purpose.
             self.stale_queued.remove(index);
-            return self.advance_playlist().await;
         }
 
         match classify_external_change(
             &uri,
             &self.spotify_upcoming,
             self.recent_earlier_upcoming(),
-            self.near_track_end(),
+            self.track_is_finishing(),
         ) {
-            ExternalChange::ResumePlaylist => self.advance_playlist().await,
+            ExternalChange::ResumePlaylist => {
+                tracing::info!(
+                    uri = %uri,
+                    "Spotify continued its own context; returning to OxyTune's playlist"
+                );
+                self.advance_playlist().await
+            }
             ExternalChange::Follow { natural } => {
                 if self.soloist_status.is_empty() || self.soloist_status == "idle" {
                     self.soloist_status = "buffering".to_owned();
                 }
-                self.follow_external(uri, item, None, natural).await
+                self.follow_external(uri, item, position, natural).await
             }
         }
     }
@@ -2520,8 +2563,17 @@ mod tests {
         );
         let autoplay_front = vec![entry("spotify:track:auto", "autoplay")];
         assert_eq!(
-            classify_external_change("spotify:track:auto", &autoplay_front, None, false),
+            classify_external_change("spotify:track:auto", &autoplay_front, None, true),
             ExternalChange::ResumePlaylist
+        );
+        // Mid-track, the same context/autoplay front is a pick from the phone.
+        assert_eq!(
+            classify_external_change("spotify:track:ctx", &context_front, None, false),
+            ExternalChange::Follow { natural: false }
+        );
+        assert_eq!(
+            classify_external_change("spotify:track:auto", &autoplay_front, None, false),
+            ExternalChange::Follow { natural: false }
         );
     }
 
@@ -2559,6 +2611,18 @@ mod tests {
         assert_eq!(
             classify_external_change("spotify:track:phone", &after, Some(&before), false),
             ExternalChange::Follow { natural: true }
+        );
+        // A playlist tap can land while the previous queue still lists that
+        // song as the next context entry. Mid-track, follow it immediately.
+        let previous_context = vec![entry("spotify:track:picked", "context")];
+        assert_eq!(
+            classify_external_change(
+                "spotify:track:picked",
+                &after,
+                Some(&previous_context),
+                false
+            ),
+            ExternalChange::Follow { natural: false }
         );
     }
 
