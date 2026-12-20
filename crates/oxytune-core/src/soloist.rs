@@ -34,6 +34,10 @@ const DEFAULT_DEVICE_NAME: &str = "OxyTune";
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_PAIRING_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound, in megabytes, for Soloist's audio cache (`--cache-size`).
+/// Soloist's own default is unlimited, so the cache grew for as long as
+/// music played; Spotify content is cached only as far as playback needs.
+const SOLOIST_CACHE_SIZE_MB: u32 = 256;
 
 /// Paths and limits for supervising the official Spotify Soloist daemon.
 #[derive(Debug, Clone)]
@@ -462,6 +466,8 @@ impl SoloistBackend {
             .arg(&config.data_dir)
             .arg("--cache-dir")
             .arg(&config.cache_dir)
+            .arg("--cache-size")
+            .arg(SOLOIST_CACHE_SIZE_MB.to_string())
             .arg("--ws")
             .arg("127.0.0.1:0");
         if let Some(volume) = config.initial_volume {

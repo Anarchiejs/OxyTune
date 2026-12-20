@@ -27,13 +27,13 @@ use tokio::{
 use crate::{
     auth::Authenticator,
     player::sync_error_stops_polling,
-    playlist::{load_track, PlaylistTrack},
+    playlist::{load_track, PlaylistError, PlaylistTrack},
     queue::{QueueSyncReport, QueuedTrack, ShuffledQueue},
     soloist::{
         PlaybackOptions, PlaybackPosition, QueueEntry, SoloistBackend, SoloistConfig, SoloistEvent,
         SoloistItem,
     },
-    sync::{PlaylistChangeSource, PlaylistSync},
+    sync::{PlaylistChangeSource, PlaylistSync, PlaylistUpdate},
 };
 
 /// How long before the end of a track OxyTune queues its next track in
@@ -59,6 +59,19 @@ const NEAR_END_MS: u64 = 5_000;
 const QUEUE_REORDER_WINDOW: Duration = Duration::from_millis(1500);
 /// Soloist may accept an unplayable URI and then emit no `track_changed`.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// While OxyTune plays here, Soloist's state is read again this often (local
+/// WebSocket only, no Web API request) so a missed event can never leave a
+/// wrong track or status on screen for long.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+/// A `get_state` request without a reply after this long may be sent again.
+const STATE_REQUEST_RETRY: Duration = Duration::from_secs(3);
+/// Upper bound for remembered stale lookaheads. Entries are removed when they
+/// are played; this only bounds the list during very long sessions.
+const MAX_STALE_QUEUED: usize = 64;
+
+/// A finished background playlist snapshot check: the updated watcher and
+/// its outcome.
+type SyncOutcome = (PlaylistSync, Result<Option<PlaylistUpdate>, PlaylistError>);
 
 /// Track metadata sent to the front end and used for cover-art lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,6 +562,39 @@ fn adopt_stale(
         .collect()
 }
 
+/// Multiset union of the entries of Spotify's queue and already known stale
+/// lookaheads: every queued entry is treated as stale exactly once.
+fn merge_stale(queued: &[String], known: &[String]) -> Vec<String> {
+    let mut merged = queued.to_vec();
+    let mut unmatched = queued.to_vec();
+    for uri in known {
+        if let Some(index) = unmatched.iter().position(|queued| queued == uri) {
+            unmatched.swap_remove(index);
+        } else {
+            merged.push(uri.clone());
+        }
+    }
+    merged
+}
+
+/// After a playlist change, the first reliable queue report makes every
+/// entry of Spotify's queue stale. Returns the new stale list, or `None`
+/// while the report cannot be trusted: an empty report while another device
+/// is active may simply not describe the queue yet.
+fn purged_stale(user_queued: &[String], stale: &[String], is_active: bool) -> Option<Vec<String>> {
+    (!user_queued.is_empty() || is_active).then(|| merge_stale(user_queued, stale))
+}
+
+/// Appends a stale lookahead, keeping at most [`MAX_STALE_QUEUED`] entries
+/// (the oldest are dropped first).
+fn push_stale(stale: &mut Vec<String>, uri: String) {
+    stale.push(uri);
+    if stale.len() > MAX_STALE_QUEUED {
+        let excess = stale.len() - MAX_STALE_QUEUED;
+        stale.drain(..excess);
+    }
+}
+
 /// State handed from one engine session to the next across a reconfigure.
 #[derive(Default)]
 struct SessionCarry {
@@ -556,6 +602,10 @@ struct SessionCarry {
     stale_queued: Vec<String>,
     autoplay: bool,
     resume: bool,
+    /// The playlist changed: nothing left in Spotify's queue by the previous
+    /// playlist (or queued before the change) is played or shown again, and
+    /// the saved position of the previous playlist is not resumed.
+    purge_queue: bool,
     volume: Option<u8>,
 }
 
@@ -587,7 +637,14 @@ async fn engine_actor(
             Ok(mut engine) => {
                 let exit = engine.run(&mut commands).await;
                 let final_state = engine.state.clone();
-                let (backend, stale_queued) = engine.into_parts();
+                let purge_queue = matches!(
+                    exit,
+                    SessionExit::Reconfigure {
+                        playlist_changed: true,
+                        ..
+                    }
+                );
+                let (backend, stale_queued) = engine.into_parts(purge_queue);
                 match exit {
                     SessionExit::Shutdown => {
                         backend.shutdown().await;
@@ -601,6 +658,7 @@ async fn engine_actor(
                         init: next_init,
                         autoplay,
                         resume,
+                        playlist_changed,
                     } => {
                         // Keep Soloist running when only the playlist or Web
                         // API connection changed: restarting it would need the
@@ -612,13 +670,17 @@ async fn engine_actor(
                                 stale_queued,
                                 autoplay,
                                 resume,
+                                purge_queue: playlist_changed,
                                 volume: Some(final_state.volume),
                             }
                         } else {
                             backend.shutdown().await;
                             SessionCarry {
+                                // Spotify's queue survives a Soloist restart.
+                                stale_queued,
                                 autoplay,
                                 resume,
+                                purge_queue: playlist_changed,
                                 ..SessionCarry::default()
                             }
                         };
@@ -727,6 +789,7 @@ enum SessionExit {
         init: Box<EngineInit>,
         autoplay: bool,
         resume: bool,
+        playlist_changed: bool,
     },
     Fatal(String),
 }
@@ -739,7 +802,9 @@ enum RunWake {
     Lookahead,
     Save,
     StartTimeout,
+    Reconcile,
     Metadata(String, Result<PlaylistTrack, String>),
+    Sync(Box<SyncOutcome>),
 }
 
 struct ConnectedEngine {
@@ -748,8 +813,15 @@ struct ConnectedEngine {
     rng: StdRng,
     sync: PlaylistSync,
     sync_stopped: bool,
+    /// A snapshot check runs in the background. The actor never waits for
+    /// the Web API: a slow request, a token refresh or a rate-limit wait
+    /// must not stop it from following Soloist's events.
+    sync_in_flight: bool,
+    sync_tx: mpsc::UnboundedSender<Box<SyncOutcome>>,
+    sync_rx: mpsc::UnboundedReceiver<Box<SyncOutcome>>,
     poll_interval: Duration,
     next_poll: Instant,
+    next_reconcile: Instant,
     playlist_setting: String,
     connected_at: Instant,
     /// OxyTune's lookahead currently waiting in Spotify's queue.
@@ -757,6 +829,9 @@ struct ConnectedEngine {
     /// Earlier OxyTune lookaheads still in Spotify's queue after a manual jump.
     stale_queued: Vec<String>,
     adopt_initial_queue: bool,
+    /// The playlist just changed: the first reliable queue report marks
+    /// every entry of Spotify's queue as stale.
+    purge_initial_queue: bool,
     spotify_upcoming: Vec<QueueEntry>,
     earlier_upcoming: Vec<QueueEntry>,
     upcoming_changed_at: Option<Instant>,
@@ -777,7 +852,8 @@ struct ConnectedEngine {
     unavailable_skips: usize,
     soloist_uri: Option<String>,
     soloist_status: String,
-    state_request_pending: bool,
+    /// When the last unanswered `get_state` was sent.
+    state_requested_at: Option<Instant>,
     options_explicit: bool,
     has_started_playback: bool,
     state: PlayerState,
@@ -805,7 +881,9 @@ impl ConnectedEngine {
     ) -> Result<Self, String> {
         let started = Instant::now();
         let saved = read_saved_state(&init.state_path);
-        let resume = init.resume_on_launch || carry.resume;
+        // The saved track and position belong to the previous playlist after
+        // a playlist change: start the new playlist fresh.
+        let resume = !carry.purge_queue && (init.resume_on_launch || carry.resume);
         let starting_volume = carry
             .volume
             .unwrap_or_else(|| {
@@ -921,19 +999,25 @@ impl ConnectedEngine {
 
         let now = Instant::now();
         let (metadata_tx, metadata_rx) = mpsc::unbounded_channel();
+        let (sync_tx, sync_rx) = mpsc::unbounded_channel();
         let mut engine = Self {
             backend,
             queue,
             rng,
             sync,
             sync_stopped: false,
+            sync_in_flight: false,
+            sync_tx,
+            sync_rx,
             poll_interval: init.poll_interval,
             next_poll: now + init.poll_interval,
+            next_reconcile: now + RECONCILE_INTERVAL,
             playlist_setting: init.playlist.clone(),
             connected_at: now,
             expected_next_uri: None,
             stale_queued: carry.stale_queued,
-            adopt_initial_queue: true,
+            adopt_initial_queue: !carry.purge_queue,
+            purge_initial_queue: carry.purge_queue,
             spotify_upcoming: Vec::new(),
             earlier_upcoming: Vec::new(),
             upcoming_changed_at: None,
@@ -949,7 +1033,8 @@ impl ConnectedEngine {
             unavailable_skips: 0,
             soloist_uri: None,
             soloist_status: String::new(),
-            state_request_pending: true,
+            // `initialize` asked Soloist for its state.
+            state_requested_at: Some(now),
             options_explicit: false,
             has_started_playback: false,
             state,
@@ -985,10 +1070,21 @@ impl ConnectedEngine {
     }
 
     /// Returns the Soloist process and every OxyTune lookahead that is still
-    /// in Spotify's queue, for the next session.
-    fn into_parts(self) -> (SoloistBackend, Vec<String>) {
+    /// in Spotify's queue, for the next session. With `purge_queue` (the
+    /// playlist changed), every entry of Spotify's queue is included: none of
+    /// them belongs to the new playlist's queue.
+    fn into_parts(self, purge_queue: bool) -> (SoloistBackend, Vec<String>) {
         let mut stale = self.stale_queued;
         stale.extend(self.expected_next_uri);
+        if purge_queue {
+            let queued: Vec<String> = self
+                .spotify_upcoming
+                .iter()
+                .filter(|entry| entry.is_user_queued())
+                .map(|entry| entry.item.uri.clone())
+                .collect();
+            stale = merge_stale(&queued, &stale);
+        }
         (self.backend, stale)
     }
 
@@ -999,12 +1095,14 @@ impl ConnectedEngine {
             let sleep_deadline = self.sleep_deadline;
             let lookahead_deadline = self.lookahead_deadline;
             let save_deadline = self.save_deadline;
+            let next_reconcile = self.next_reconcile;
             let start_deadline = self
                 .start_requested_at
                 .map(|requested| requested + START_TIMEOUT);
             let wake = {
                 let backend = &mut self.backend;
                 let metadata_rx = &mut self.metadata_rx;
+                let sync_rx = &mut self.sync_rx;
                 tokio::select! {
                     command = commands.recv() => RunWake::Command(command),
                     event = backend.next_event() => RunWake::Event(event),
@@ -1013,7 +1111,9 @@ impl ConnectedEngine {
                     _ = sleep_until(lookahead_deadline.unwrap_or_else(Instant::now)), if lookahead_deadline.is_some() => RunWake::Lookahead,
                     _ = sleep_until(save_deadline.unwrap_or_else(Instant::now)), if save_deadline.is_some() => RunWake::Save,
                     _ = sleep_until(start_deadline.unwrap_or_else(Instant::now)), if start_deadline.is_some() => RunWake::StartTimeout,
+                    _ = sleep_until(next_reconcile) => RunWake::Reconcile,
                     Some((uri, result)) = metadata_rx.recv() => RunWake::Metadata(uri, result),
+                    Some(outcome) = sync_rx.recv() => RunWake::Sync(outcome),
                 }
             };
 
@@ -1106,6 +1206,7 @@ impl ConnectedEngine {
                             init: next_init,
                             autoplay: playlist_changed && was_playing,
                             resume: !playlist_changed,
+                            playlist_changed,
                         };
                     }
                     EngineCommand::Shutdown(reply) => {
@@ -1127,7 +1228,7 @@ impl ConnectedEngine {
                 }
                 RunWake::Timer => {
                     self.next_poll = Instant::now() + self.poll_interval;
-                    self.check_sync(self.expected_next_uri.is_some()).await;
+                    self.request_sync();
                 }
                 RunWake::SleepTimer => {
                     if self.sleep_deadline.is_some() {
@@ -1152,7 +1253,17 @@ impl ConnectedEngine {
                         }
                     }
                 }
+                RunWake::Reconcile => {
+                    self.next_reconcile = Instant::now() + RECONCILE_INTERVAL;
+                    if self.should_reconcile() {
+                        self.request_state_once().await;
+                    }
+                }
                 RunWake::Metadata(uri, result) => self.apply_looked_up_metadata(&uri, result),
+                RunWake::Sync(outcome) => {
+                    let (sync, result) = *outcome;
+                    self.apply_sync_result(sync, result);
+                }
             }
         }
     }
@@ -1310,11 +1421,36 @@ impl ConnectedEngine {
             .is_some_and(|requested| requested.elapsed() < ACTIVATION_GRACE)
     }
 
+    /// Asks Soloist for a full state snapshot unless a request is already
+    /// waiting for its reply. A request that got no reply (for example across
+    /// a Soloist restart) does not block later ones.
     async fn request_state_once(&mut self) {
-        if !self.state_request_pending {
-            self.state_request_pending = true;
+        let pending = self
+            .state_requested_at
+            .is_some_and(|requested| requested.elapsed() < STATE_REQUEST_RETRY);
+        if !pending {
+            self.state_requested_at = Some(Instant::now());
             let _ = self.backend.request_state().await;
         }
+    }
+
+    /// Whether the periodic state check may run now. It needs OxyTune to be
+    /// the active device and is skipped around a track boundary, where the
+    /// boundary handlers already compare Spotify's report with the queue.
+    fn should_reconcile(&self) -> bool {
+        if !self.state.is_active || self.awaiting_start.is_some() || !self.has_started_playback {
+            return false;
+        }
+        let Some(track) = &self.state.track else {
+            return false;
+        };
+        track.duration_ms == 0
+            || self.projected_position_ms() + LOOKAHEAD_LEAD_MS + NEAR_END_MS < track.duration_ms
+    }
+
+    /// Remembers an OxyTune lookahead that stays in Spotify's queue.
+    fn remember_stale(&mut self, uri: String) {
+        push_stale(&mut self.stale_queued, uri);
     }
 
     async fn handle_play_pause(&mut self) -> Result<(), String> {
@@ -1613,8 +1749,9 @@ impl ConnectedEngine {
         self.state.status = "buffering".to_owned();
         self.state.error = None;
         self.publish();
-        // Check the snapshot on every track change before a lookahead is chosen.
-        self.check_sync(false).await;
+        // Check the snapshot on every track change, in the background; the
+        // result arrives long before the lookahead is chosen.
+        self.request_sync();
         self.ensure_explicit_options().await?;
         if resume_position > 0 {
             self.backend
@@ -1637,7 +1774,7 @@ impl ConnectedEngine {
         // Soloist cannot remove a queued entry: a lookahead that will not be
         // reached naturally stays in Spotify's queue and is recognized later.
         if let Some(lookahead) = self.expected_next_uri.take() {
-            self.stale_queued.push(lookahead);
+            self.remember_stale(lookahead);
         }
         let was_active = self.state.is_active;
         self.remote = false;
@@ -1935,7 +2072,7 @@ impl ConnectedEngine {
         self.soloist_uri = None;
         self.soloist_status.clear();
         if let Some(lookahead) = self.expected_next_uri.take() {
-            self.stale_queued.push(lookahead);
+            self.remember_stale(lookahead);
         }
         self.lookahead_deadline = None;
         self.lookahead_skipped_for = None;
@@ -1953,7 +2090,7 @@ impl ConnectedEngine {
         is_active: bool,
         options: PlaybackOptions,
     ) -> Result<(), String> {
-        self.state_request_pending = false;
+        self.state_requested_at = None;
         self.set_active(is_active, false).await;
         if pending_start_matches(self.awaiting_start.as_deref(), uri.as_deref()) {
             // A new URI normally confirms via track_changed, but Soloist does
@@ -2085,7 +2222,7 @@ impl ConnectedEngine {
             None => {
                 // Ask Soloist for a full snapshot with the complete metadata;
                 // it updates the displayed track when it arrives.
-                self.state_request_pending = false;
+                self.state_requested_at = None;
                 self.request_state_once().await;
                 item.as_ref().map(NowPlaying::from).unwrap_or_else(|| {
                     NowPlaying::from(&SoloistItem {
@@ -2327,7 +2464,7 @@ impl ConnectedEngine {
                     self.state.speed = 0.0;
                     self.state.status = "buffering".to_owned();
                     self.publish();
-                    self.check_sync(false).await;
+                    self.request_sync();
                     self.ensure_explicit_options().await?;
                     self.on_track_boundary().await
                 }
@@ -2437,6 +2574,25 @@ impl ConnectedEngine {
             .filter(|entry| entry.is_user_queued())
             .map(|entry| entry.item.uri.clone())
             .collect();
+        // After a playlist change, everything already in Spotify's queue was
+        // queued for the previous playlist (or before the change): purge it
+        // from OxyTune's point of view. Soloist cannot remove queue entries,
+        // so they are never shown or followed, and one that Spotify reaches
+        // is replaced by the new playlist's next track at once. An empty
+        // report counts only while OxyTune is the active device.
+        let purged = self
+            .purge_initial_queue
+            .then(|| purged_stale(&user_queued, &self.stale_queued, self.state.is_active))
+            .flatten();
+        if let Some(stale) = purged {
+            self.purge_initial_queue = false;
+            self.stale_queued = stale;
+            tracing::info!(
+                queued = user_queued.len(),
+                stale = self.stale_queued.len(),
+                "Playlist changed; ignoring entries left in Spotify's queue"
+            );
+        }
         // Reports sent while Soloist is inactive or switching device can be
         // empty, so adopt the first report that lists queued entries. Stale
         // entries are never dropped because a report misses them; they are
@@ -2465,12 +2621,36 @@ impl ConnectedEngine {
         self.publish();
     }
 
-    async fn check_sync(&mut self, protect_first: bool) {
+    /// Starts a background playlist snapshot check unless one is running.
+    fn request_sync(&mut self) {
+        if self.sync_stopped || self.sync_in_flight {
+            return;
+        }
+        self.sync_in_flight = true;
+        let mut sync = self.sync.clone();
+        let sender = self.sync_tx.clone();
+        tokio::spawn(async move {
+            let result = sync.check_for_update().await;
+            // The session may have ended meanwhile; its result is then moot.
+            let _ = sender.send(Box::new((sync, result)));
+        });
+    }
+
+    /// Merges a finished snapshot check into the queue. A queued Soloist
+    /// lookahead is protected when the result arrives.
+    fn apply_sync_result(
+        &mut self,
+        sync: PlaylistSync,
+        result: Result<Option<PlaylistUpdate>, PlaylistError>,
+    ) {
+        self.sync_in_flight = false;
+        self.sync = sync;
         if self.sync_stopped {
             return;
         }
-        match self.sync.check_for_update().await {
+        match result {
             Ok(Some(update)) => {
+                let protect_first = self.expected_next_uri.is_some();
                 let report: QueueSyncReport =
                     self.queue
                         .sync_playlist(update.tracks, &mut self.rng, protect_first);
@@ -2508,8 +2688,9 @@ impl ConnectedEngine {
 #[cfg(test)]
 mod tests {
     use super::{
-        adopt_stale, classify_external_change, foreign_queue, pending_start_matches, EngineHandle,
-        EngineInit, ExternalChange, NowPlaying,
+        adopt_stale, classify_external_change, foreign_queue, merge_stale, pending_start_matches,
+        purged_stale, push_stale, EngineHandle, EngineInit, ExternalChange, NowPlaying,
+        MAX_STALE_QUEUED,
     };
     use crate::{
         auth::{AuthConfig, Authenticator},
@@ -2662,6 +2843,61 @@ mod tests {
                 "spotify:track:in-playlist".to_owned(),
                 "spotify:track:carried".to_owned()
             ]
+        );
+    }
+
+    #[test]
+    fn merging_stale_entries_counts_each_queued_occurrence_once() {
+        let queued = vec!["a".to_owned(), "b".to_owned(), "a".to_owned()];
+        let known = vec!["a".to_owned(), "c".to_owned()];
+        let mut merged = merge_stale(&queued, &known);
+        merged.sort();
+        assert_eq!(merged, ["a", "a", "b", "c"]);
+        assert!(merge_stale(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_playlist_change_purges_everything_left_in_spotifys_queue() {
+        // The previous playlist left its lookaheads and a track queued from a
+        // phone in Spotify's queue. None of them is in the new playlist.
+        let upcoming = [
+            entry("spotify:track:old-lookahead", "queue"),
+            entry("spotify:track:phone-pick", "queue"),
+            entry("spotify:track:old-lookahead-2", "queue"),
+            entry("spotify:track:context", "context"),
+        ];
+        let user_queued: Vec<String> = upcoming
+            .iter()
+            .filter(|entry| entry.is_user_queued())
+            .map(|entry| entry.item.uri.clone())
+            .collect();
+        let carried = vec!["spotify:track:old-lookahead".to_owned()];
+        let stale = purged_stale(&user_queued, &carried, true).expect("report is trusted");
+        assert_eq!(stale.len(), 3, "each queued entry is stale exactly once");
+        // Nothing of the previous queue is shown as Spotify's own queue.
+        assert!(foreign_queue(&upcoming, &stale, None).is_empty());
+        // Followed tracks from another app would come from that list: purged.
+        assert!(stale.iter().any(|uri| uri == "spotify:track:phone-pick"));
+    }
+
+    #[test]
+    fn an_empty_queue_report_from_another_device_does_not_end_the_purge() {
+        let carried = vec!["spotify:track:old-lookahead".to_owned()];
+        assert_eq!(purged_stale(&[], &carried, false), None);
+        assert_eq!(purged_stale(&[], &carried, true), Some(carried.clone()));
+    }
+
+    #[test]
+    fn stale_lookaheads_stay_bounded_during_long_sessions() {
+        let mut stale = Vec::new();
+        for index in 0..(MAX_STALE_QUEUED + 10) {
+            push_stale(&mut stale, format!("spotify:track:{index}"));
+        }
+        assert_eq!(stale.len(), MAX_STALE_QUEUED);
+        assert_eq!(stale.first().map(String::as_str), Some("spotify:track:10"));
+        assert_eq!(
+            stale.last().map(String::as_str),
+            Some(format!("spotify:track:{}", MAX_STALE_QUEUED + 9).as_str())
         );
     }
 

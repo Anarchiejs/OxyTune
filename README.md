@@ -54,13 +54,13 @@ The rest of this document covers features, manual setup, and implementation deta
 
 - **Web API authorization:** OAuth 2.0 Authorization Code with PKCE for Spotify's Web API, using the single `playlist-read-private` scope. No Client Secret is needed or stored.
 - **Playlist loading:** follows every Spotify `next` page offset and reads up to 100 playlist items per request. Regular tracks become playback entries; episodes, local files, and unknown item types are skipped.
-- **Live sync:** checks the playlist's `snapshot_id` on every track change and every 90 seconds during playback. Changes are merged into the remaining queue without restarting the current track.
+- **Live sync:** checks the playlist's `snapshot_id` on every track change and every 90 seconds during playback. Changes are merged into the remaining queue without restarting the current track. The check runs in the background, so a slow network, a token refresh, or a rate-limit wait never delays playback control.
 - **Shuffle and playlist order:** shuffle mode keeps actual history for Previous and Next; ordered mode follows the playlist circularly. The mode can be switched without stopping the current track.
 - **Up next:** shows the current track and the future queue in actual play order. Rows can be played now, moved to Next, or moved up and down.
 - **Playlist search:** filters the current playlist in memory by title, artist, or album. Results can be played now or queued next.
 - **Sleep timer:** pauses after a wall-clock duration or a number of track boundaries. The timer keeps running while the window is closed.
 - **Playlist picker:** lists the signed-in account's playlists on demand, with search, lazy cover thumbnails, and the reported item count.
-- **Spotify on your phone:** pick a track on your phone with the **OxyTune** device selected and OxyTune plays and shows it, labeled *from your Spotify app*. Tracks you add to the queue on your phone play next and appear under **From Spotify** in Up next; once they are done, OxyTune continues your playlist. Moving playback to another device simply pauses OxyTune; press Play to take it back.
+- **Spotify on your phone:** pick a track on your phone with the **OxyTune** device selected and OxyTune plays and shows it, labeled *from your Spotify app*. Tracks you add to the queue on your phone play next and appear under **From Spotify** in Up next; once they are done, OxyTune continues your playlist. Moving playback to another device simply pauses OxyTune; press Play to take it back. When you switch to another playlist, everything already waiting in Spotify's queue is dropped from OxyTune's point of view: it is neither shown nor played, so the old playlist never mixes into the new one.
 - **Desktop integrations:** a tray icon that shows the paused state and the current track in its tooltip, a tray menu with playback, shuffle, and sleep-timer controls, Previous/Play/Next buttons in the taskbar thumbnail, track progress on the taskbar button, optional window on launch, global shortcuts, Windows media controls, track notifications, launch at login, resume, remembered volume, and a cover-derived color palette.
 - **Animated interface:** covers slide in the direction of Next or Previous, the paused cover recedes and springs back, the play button morphs between play and pause, a blurred copy of the cover and four drifting colour fields tint the window, long titles scroll, panels grow out of their header buttons, lists show skeleton rows while they load, and an immersive view shows a larger cover. Keyboard keys work inside the window. All of this exists only while the window is open, and Windows' "reduce animations" setting is respected.
 - **Caches:** Web API tokens, desktop settings, a small playback session, diagnostic logs, and cover-art files. Playlist metadata stays in memory.
@@ -300,11 +300,11 @@ In shuffle mode, `ShuffledQueue::sync_playlist` compares track URI multiplicitie
 
 In ordered mode, sync keeps the current track and rebuilds the future order from the new playlist after that position, keeping a protected Soloist lookahead first. If the current track disappears, it keeps playing while upcoming restarts from the new listing.
 
-The CLI runtime checks for updates on each track change after the first and on its poll timer, without restarting the current track. The desktop actor runs the same queue and sync rules while handling UI commands, Soloist events, snapshot timers, and sleep deadlines.
+The CLI runtime checks for updates on each track change after the first and on its poll timer, without restarting the current track. The desktop actor runs the same queue and sync rules while handling UI commands, Soloist events, snapshot timers, and sleep deadlines. It never waits for the Web API itself: snapshot checks run as background tasks and their result is merged when it arrives (the Soloist lookahead is protected at that moment). While Soloist is the active device, the actor also re-reads Soloist's state every 30 seconds away from track boundaries (local WebSocket only), so a missed event cannot leave a wrong track or status displayed.
 
 ### Soloist supervision
 
-`SoloistBackend` starts the official executable with `--device-name OxyTune`, the configured data and cache directories, and `--ws 127.0.0.1:0`. It redirects Soloist output to `<config>/soloist-cache/soloist.log` and supervises the child process with `kill_on_drop(true)`. OxyTune refuses to attach to an already reachable Soloist instance using the same data directory.
+`SoloistBackend` starts the official executable with `--device-name OxyTune`, the configured data and cache directories, `--cache-size 256` (Soloist's own default cache is unlimited), and `--ws 127.0.0.1:0`. It redirects Soloist output to `<config>/soloist-cache/soloist.log` and supervises the child process with `kill_on_drop(true)`. OxyTune refuses to attach to an already reachable Soloist instance using the same data directory.
 
 `connect` does not activate the device or change shuffle/repeat, because another Spotify app may be the active device. The CLI configures explicit queue control on its first `start_track`. The desktop engine activates Soloist on explicit playback and disables shuffle/repeat after its own start is confirmed. Playback then sends `play` for the selected track and preloads OxyTune's next track with `add_to_queue`. A track ends when Soloist reports the following item or playback becomes idle. If Soloist started an unexpected item, OxyTune corrects the queue. At the final track of a limited run the backend pauses Soloist and stops the supervised process.
 
@@ -322,7 +322,7 @@ OxyTune uses these files under its config directory (by default `%APPDATA%\OxyTu
 | `covers/*.img` | Derived cover-art cache keyed by SHA-256 of the image URL. Safe to delete. |
 | `logs/oxytune.log` | Desktop diagnostics. Appended across runs; never contains tokens or API keys. |
 | `soloist-data/` | Managed by Soloist: API key, paired Connect session, and settings. Treat it as sensitive. |
-| `soloist-cache/` | Soloist's volatile cache and its own log. |
+| `soloist-cache/` | Soloist's volatile cache (limited to 256 MB) and its own log. |
 
 `OXYTUNE_CONFIG_DIR` or `--config-dir` changes the base directory. On Windows the files inherit the user's profile ACLs. On Unix, newly created token files use mode `0600` and a new config directory uses `0700`.
 
@@ -424,7 +424,7 @@ A console window should not appear. If it does, make sure you launched the curre
 
 - **Soloist is external and expires:** update it from Spotify's official download page; do not redistribute the binary in this repository.
 - **Playlist selection:** you can switch playlists in Settings. Changing the playlist reloads it without restarting Soloist and keeps playing if music was playing. Playlist metadata is kept only in memory.
-- **Immediate-queue behavior:** OxyTune queues its next track in Spotify's shared queue only about 15 seconds before the current track ends, and never behind tracks queued from another app. Soloist cannot remove a queued entry: if you skip during those last seconds, the leftover entry is recognized later and either played as the next playlist track or replaced at the boundary (a very short transitional start can occur).
+- **Immediate-queue behavior:** OxyTune queues its next track in Spotify's shared queue only about 15 seconds before the current track ends, and never behind tracks queued from another app. Soloist cannot remove a queued entry: if you skip during those last seconds, the leftover entry is recognized later and either played as the next playlist track or replaced at the boundary (a very short transitional start can occur). The same applies to entries left in the queue when you switch playlists: each one is replaced by the new playlist's next track when Spotify reaches it.
 - **Tracks from other Spotify apps:** when Soloist does not report a followed track's artists or duration, OxyTune looks them up once with the Web API `get-track` operation and keeps them only in memory.
 - **Resume scope:** only the current track URI, approximate position, playing flag, remembered volume, and shuffle preference persist. Upcoming order, manual queue changes, shuffle history, search state, and sleep timers are in memory only.
 - **Platform scope:** the desktop app is validated on Windows 11. The standalone Windows installer is built with Inno Setup by `scripts\build-installer.ps1`; Tauri bundling (`bundle.active` is false) is not used.
