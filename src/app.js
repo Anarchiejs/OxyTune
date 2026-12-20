@@ -64,6 +64,10 @@
   const queueStatus = $("queue-status");
   const queueError = $("queue-error");
   const queueList = $("queue-list");
+  const spotifyQueueSection = $("spotify-queue-section");
+  const spotifyQueueList = $("spotify-queue-list");
+  const spotifyQueueCount = $("spotify-queue-count");
+  const queueHeadingLabel = $("queue-heading-label");
   const searchPanel = $("search-panel");
   const searchBody = searchPanel.querySelector(".side-panel-body");
   const playlistSearch = $("playlist-search");
@@ -116,6 +120,9 @@
   let state = null;
   let scrubbing = false;
   let volumeDragging = false;
+  let volumeSending = false;
+  let volumePending = null;
+  let volumeReleasePending = false;
   let lastVolume = 40;
   let lastTrackUri = null;
   let coverRequest = 0;
@@ -1534,6 +1541,7 @@
       title = next.track.title;
       artist = next.track.artists?.length ? next.track.artists.join(", ") : "Unknown artist";
       album = next.track.album || "Spotify";
+      if (next.fromSpotify) album = `${album} \u00b7 from your Spotify app`;
     } else {
       title = next.status === "setup" ? "Welcome to OxyTune" : "Preparing OxyTune…";
       artist = "\u00a0";
@@ -1582,10 +1590,11 @@
 
   function renderVolume(volumePercent) {
     const v = clamp(Math.round(volumePercent), 0, 100);
-    if (!volumeDragging) {
-      volume.value = String(v);
-      volumeValue.textContent = String(v);
-    }
+    // While the slider moves, it shows its own position; the engine's
+    // state may still describe an earlier step.
+    if (volumeDragging) return;
+    volume.value = String(v);
+    volumeValue.textContent = String(v);
     setFill(volume, v);
     volumeRow.dataset.muted = String(v === 0);
     const muteLabel = v === 0 ? "Restore volume" : "Mute";
@@ -1625,14 +1634,56 @@
   function renderQueueNowPlaying() {
     const track = state?.track;
     const title = track?.title || "Nothing playing";
-    const artist = track?.artists?.length ? track.artists.join(", ") : "";
+    let artist = track?.artists?.length ? track.artists.join(", ") : "";
+    if (track && state?.fromSpotify) artist = artist ? `${artist} \u00b7 from Spotify` : "From Spotify";
     if (queueNowTitle.textContent !== title) queueNowTitle.textContent = title;
     if (queueNowArtist.textContent !== artist) queueNowArtist.textContent = artist;
+  }
+
+  let spotifyQueueSignature = "";
+
+  // Tracks another Spotify app (a phone) queued on this device. They are
+  // played by Spotify before OxyTune's playlist resumes, so they are shown
+  // read-only above the playlist's upcoming tracks.
+  function renderSpotifyQueue() {
+    const items = Array.isArray(state?.spotifyQueue) ? state.spotifyQueue : [];
+    const signature = items
+      .map((track) => `${track.uri}~${track.title}~${(track.artists || []).join(",")}`)
+      .join("|");
+    if (signature === spotifyQueueSignature) return;
+    spotifyQueueSignature = signature;
+    spotifyQueueSection.hidden = items.length === 0;
+    queueHeadingLabel.textContent = items.length ? "Then your playlist" : "Upcoming";
+    spotifyQueueCount.textContent = items.length
+      ? `${items.length} track${items.length === 1 ? "" : "s"}`
+      : "";
+    spotifyQueueList.replaceChildren(
+      ...items.map((track, index) => {
+        const item = document.createElement("li");
+        item.className = "queue-row is-static";
+        const main = document.createElement("div");
+        main.className = "queue-main";
+        const position = document.createElement("span");
+        position.className = "queue-index";
+        position.textContent = String(index + 1);
+        const copy = document.createElement("span");
+        copy.className = "queue-copy";
+        const title = document.createElement("strong");
+        title.textContent = track.title;
+        const artist = document.createElement("small");
+        artist.textContent = track.artists?.length ? track.artists.join(", ") : "Unknown artist";
+        copy.append(title, artist);
+        main.append(position, copy);
+        item.append(main);
+        return item;
+      }),
+    );
   }
 
   function renderQueueList() {
     const previousPositions = captureRowPositions(queueList);
     renderQueueNowPlaying();
+    renderSpotifyQueue();
     queueList.replaceChildren();
     queueCount.textContent = upNext.length
       ? `${upNext.length} track${upNext.length === 1 ? "" : "s"}`
@@ -1972,11 +2023,12 @@
     renderControls(next);
     renderShuffle(next);
     renderSleep(next);
+    if (!queuePanel.hidden) renderSpotifyQueue();
     if (queuePanel.hidden) {
-      queueSignature = `${next.track?.uri || ""}|${next.queueLen}|${next.shuffleEnabled}|${next.cycle}`;
+      queueSignature = `${next.track?.uri || ""}|${next.queueLen}|${next.shuffleEnabled}|${next.cycle}|${next.fromSpotify}`;
     } else {
       renderQueueNowPlaying();
-      const signature = `${next.track?.uri || ""}|${next.queueLen}|${next.shuffleEnabled}|${next.cycle}`;
+      const signature = `${next.track?.uri || ""}|${next.queueLen}|${next.shuffleEnabled}|${next.cycle}|${next.fromSpotify}`;
       if (signature !== queueSignature) {
         queueSignature = signature;
         loadUpNext(false);
@@ -2031,8 +2083,38 @@
     command("seek", { positionMs: target });
   });
 
+  // The volume follows the slider while it moves, like a hardware fader:
+  // every new position is sent at once, and positions reached while a
+  // request is still in flight are coalesced into the latest one.
+  async function pumpVolume() {
+    if (volumeSending) return;
+    volumeSending = true;
+    while (volumePending !== null) {
+      const value = volumePending;
+      volumePending = null;
+      try {
+        await invoke("set_volume", { volume: value });
+      } catch (error) {
+        showMessage(errorText(error));
+      }
+      if (volumePending !== null) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    volumeSending = false;
+    if (volumeReleasePending) {
+      volumeReleasePending = false;
+      volumeDragging = false;
+      if (state) renderVolume(state.volume);
+    }
+  }
+
+  function sendVolume(value) {
+    volumePending = clamp(Math.round(value), 0, 100);
+    pumpVolume();
+  }
+
   volume.addEventListener("input", () => {
     volumeDragging = true;
+    volumeReleasePending = false;
     const value = Number(volume.value);
     volumeValue.textContent = String(value);
     setFill(volume, value);
@@ -2040,12 +2122,18 @@
     const muteLabel = value === 0 ? "Restore volume" : "Mute";
     $("mute").setAttribute("aria-label", muteLabel);
     $("mute").title = muteLabel;
+    sendVolume(value);
   });
   volume.addEventListener("change", () => {
-    volumeDragging = false;
     const value = clamp(Math.round(Number(volume.value)), 0, 100);
     if (value > 0) lastVolume = value;
-    command("set_volume", { volume: value });
+    if (state && value === state.volume && !volumeSending && volumePending === null) {
+      volumeDragging = false;
+      return;
+    }
+    // Keep showing the slider's own value until the final position is applied.
+    volumeReleasePending = true;
+    sendVolume(value);
   });
 
   $("mute").addEventListener("click", () => {

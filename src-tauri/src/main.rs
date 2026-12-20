@@ -228,12 +228,15 @@ async fn save_settings(
         }
     };
 
+    // Only the playlist, the Web API connection, and the Soloist binary need
+    // a reload. "Resume on launch" is read at startup only, and the sync
+    // interval and remembered volume are applied live without interrupting
+    // playback.
     let engine_changed = previous.client_id != saved.client_id
         || previous.redirect_uri != saved.redirect_uri
         || previous.playlist != saved.playlist
-        || previous.soloist_bin != saved.soloist_bin
-        || previous.poll_interval_secs != saved.poll_interval_secs
-        || previous.resume_on_launch != saved.resume_on_launch
+        || previous.soloist_bin != saved.soloist_bin;
+    let preferences_changed = previous.poll_interval_secs != saved.poll_interval_secs
         || previous.remember_volume != saved.remember_volume;
     if engine_changed {
         let init = state.engine_init(&saved, false)?;
@@ -242,7 +245,13 @@ async fn save_settings(
                 "Settings were saved, but the playback engine could not reload: {error}"
             ));
         }
-    } else if previous.shuffle_enabled != saved.shuffle_enabled {
+    } else if preferences_changed {
+        let init = state.engine_init(&saved, false)?;
+        engine
+            .update_preferences(init.remember_volume, init.poll_interval)
+            .await?;
+    }
+    if !engine_changed && previous.shuffle_enabled != saved.shuffle_enabled {
         // Shuffle is normally saved immediately by the header toggle; if a
         // settings form ever changes it, apply it live without reloading.
         engine.set_shuffle(saved.shuffle_enabled).await?;

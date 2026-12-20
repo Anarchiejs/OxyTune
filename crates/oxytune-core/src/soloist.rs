@@ -52,6 +52,8 @@ pub struct SoloistConfig {
     pub pairing_timeout: Duration,
     /// How long to wait for a requested track to start.
     pub start_timeout: Duration,
+    /// Volume Soloist starts with (`--initial-volume`), when set.
+    pub initial_volume: Option<u8>,
 }
 
 impl SoloistConfig {
@@ -69,7 +71,68 @@ impl SoloistConfig {
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             pairing_timeout: DEFAULT_PAIRING_TIMEOUT,
             start_timeout: DEFAULT_START_TIMEOUT,
+            initial_volume: None,
         }
+    }
+
+    /// Whether a running Soloist started with `self` serves `other` as well.
+    ///
+    /// Only the process identity matters (binary, directories, device name);
+    /// the initial volume and timeouts do not require a restart.
+    pub fn same_process(&self, other: &SoloistConfig) -> bool {
+        self.executable == other.executable
+            && self.data_dir == other.data_dir
+            && self.cache_dir == other.cache_dir
+            && self.device_name == other.device_name
+    }
+}
+
+/// Display metadata Soloist attaches to a playable item.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SoloistItem {
+    /// Canonical Spotify URI.
+    pub uri: String,
+    /// Track title.
+    pub title: String,
+    /// Artist names.
+    pub artists: Vec<String>,
+    /// Album name.
+    pub album: String,
+    /// Largest cover image URL.
+    pub cover_url: Option<String>,
+    /// Duration in milliseconds (0 when unknown).
+    pub duration_ms: u64,
+}
+
+/// One upcoming entry of Spotify's play queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEntry {
+    /// `queue` (added by a user or app), `context`, `autoplay`, ...
+    pub source: String,
+    /// The queued item.
+    pub item: SoloistItem,
+}
+
+impl QueueEntry {
+    /// Whether this entry was explicitly added to Spotify's queue.
+    pub fn is_user_queued(&self) -> bool {
+        self.source == "queue"
+    }
+}
+
+/// Shuffle/repeat options reported with a playback snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaybackOptions {
+    /// Context shuffle, when reported.
+    pub shuffle: Option<bool>,
+    /// `off`, `context`, or `track`, when reported.
+    pub repeat: Option<String>,
+}
+
+impl PlaybackOptions {
+    /// Whether Soloist follows only explicitly queued items (no shuffle/repeat).
+    pub fn is_explicit(&self) -> bool {
+        self.shuffle == Some(false) && self.repeat.as_deref() == Some("off")
     }
 }
 
@@ -102,12 +165,16 @@ pub enum SoloistEvent {
         status: String,
         /// Current item URI, when available.
         uri: Option<String>,
+        /// Current item metadata, when available.
+        item: Option<SoloistItem>,
         /// Position anchor.
         position: PlaybackPosition,
         /// Volume percentage, when supplied.
         volume: Option<u8>,
         /// Whether Soloist is the active Connect device.
         is_active: bool,
+        /// Shuffle/repeat options.
+        options: PlaybackOptions,
     },
     /// A granular playback status change.
     PlaybackChanged {
@@ -118,6 +185,13 @@ pub enum SoloistEvent {
     TrackChanged {
         /// URI of the new item, when available.
         uri: Option<String>,
+        /// Metadata of the new item, when available.
+        item: Option<SoloistItem>,
+    },
+    /// Spotify's upcoming play queue changed.
+    QueueChanged {
+        /// Upcoming entries in play order.
+        upcoming: Vec<QueueEntry>,
     },
     /// A new position anchor (use it to interpolate locally between events).
     PositionSync(PlaybackPosition),
@@ -166,18 +240,42 @@ pub fn parse_event(event: &Value) -> SoloistEvent {
         "playback_state" => SoloistEvent::PlaybackState {
             status: event_status(event).unwrap_or("").to_owned(),
             uri: entity_uri(event).map(str::to_owned),
+            item: event.get("item").and_then(parse_item),
             position: parse_position(event),
             volume: event_volume(event),
             is_active: event
                 .get("is_active")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            options: parse_options(event),
         },
         "playback_changed" => SoloistEvent::PlaybackChanged {
             status: event_status(event).unwrap_or("").to_owned(),
         },
         "track_changed" => SoloistEvent::TrackChanged {
             uri: entity_uri(event).map(str::to_owned),
+            item: event.get("item").and_then(parse_item),
+        },
+        "queue_changed" => SoloistEvent::QueueChanged {
+            upcoming: event
+                .get("upcoming")
+                .and_then(Value::as_array)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| {
+                            Some(QueueEntry {
+                                source: entry
+                                    .get("source")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
+                                item: parse_item(entry.get("item")?)?,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         },
         "position_sync" => SoloistEvent::PositionSync(parse_position(event)),
         "volume_changed" => SoloistEvent::VolumeChanged {
@@ -213,6 +311,80 @@ fn parse_position(event: &Value) -> PlaybackPosition {
     }
 }
 
+/// Reads Soloist's item JSON (`uri` plus `decorations`, `creators`, `parent`
+/// and `playback`) into display metadata.
+fn parse_item(item: &Value) -> Option<SoloistItem> {
+    let uri = item
+        .get("uri")
+        .and_then(Value::as_str)
+        .filter(|uri| !uri.is_empty())?
+        .to_owned();
+    let name_of = |entity: &Value| {
+        entity
+            .pointer("/decorations/identity/name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let title = name_of(item).unwrap_or_default();
+    let artists = item
+        .get("creators")
+        .and_then(Value::as_array)
+        .map(|creators| {
+            creators
+                .iter()
+                .filter_map(|creator| creator.get("entity").and_then(name_of))
+                .collect()
+        })
+        .unwrap_or_default();
+    let album = item
+        .pointer("/parent/entity")
+        .and_then(name_of)
+        .unwrap_or_default();
+    let covers = item
+        .pointer("/decorations/visual_identity/cover")
+        .and_then(Value::as_array);
+    let cover_url = covers.and_then(|covers| {
+        let url_for = |size: &str| {
+            covers
+                .iter()
+                .find(|cover| cover.get("size").and_then(Value::as_str) == Some(size))
+                .and_then(|cover| cover.get("url").and_then(Value::as_str))
+        };
+        url_for("xlarge")
+            .or_else(|| url_for("large"))
+            .or_else(|| url_for("default"))
+            .or_else(|| {
+                covers
+                    .last()
+                    .and_then(|cover| cover.get("url").and_then(Value::as_str))
+            })
+            .map(str::to_owned)
+    });
+    let duration_ms = item
+        .pointer("/playback/duration_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(SoloistItem {
+        uri,
+        title,
+        artists,
+        album,
+        cover_url,
+        duration_ms,
+    })
+}
+
+fn parse_options(event: &Value) -> PlaybackOptions {
+    let options = event.get("options").unwrap_or(&Value::Null);
+    PlaybackOptions {
+        shuffle: options.get("shuffle").and_then(Value::as_bool),
+        repeat: options
+            .get("repeat")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }
+}
+
 fn event_volume(event: &Value) -> Option<u8> {
     event
         .get("volume")
@@ -231,6 +403,7 @@ pub struct SoloistBackend {
     expected_next_uri: Option<String>,
     next_ready: bool,
     needs_restart: bool,
+    cli_prepared: bool,
 }
 
 impl SoloistBackend {
@@ -290,7 +463,13 @@ impl SoloistBackend {
             .arg("--cache-dir")
             .arg(&config.cache_dir)
             .arg("--ws")
-            .arg("127.0.0.1:0")
+            .arg("127.0.0.1:0");
+        if let Some(volume) = config.initial_volume {
+            command
+                .arg("--initial-volume")
+                .arg(volume.min(100).to_string());
+        }
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_file_for_stderr))
@@ -314,6 +493,13 @@ impl SoloistBackend {
                 config.executable.display()
             ))
         })?;
+
+        // Tie Soloist's lifetime to this process: if OxyTune exits without
+        // running its shutdown path (crash, abort, Task Manager), Windows
+        // closes the job and kills Soloist instead of leaving an orphan that
+        // keeps playing and holds the data-directory lock.
+        #[cfg(windows)]
+        process_job::assign(&child);
 
         let started = Instant::now();
         let (addr, port) = loop {
@@ -343,16 +529,18 @@ impl SoloistBackend {
         let (socket, _) = match timeout(Duration::from_secs(5), connect_async(url.as_str())).await {
             Ok(Ok(pair)) => pair,
             Ok(Err(error)) => {
+                let _ = child.kill().await;
                 return Err(PlayerError::SoloistApi(format!(
                     "could not connect to {url}: {error}. Inspect {}.",
                     log_path.display()
-                )))
+                )));
             }
             Err(_) => {
+                let _ = child.kill().await;
                 return Err(PlayerError::SoloistApi(format!(
                     "timed out connecting to {url}. Inspect {}.",
                     log_path.display()
-                )))
+                )));
             }
         };
 
@@ -365,10 +553,32 @@ impl SoloistBackend {
             expected_next_uri: None,
             next_ready: false,
             needs_restart: false,
+            cli_prepared: false,
         };
-        backend.wait_for_auth().await?;
-        backend.configure_explicit_queue().await?;
+        // Do not activate the device or change shuffle/repeat here: while
+        // another Spotify device (a phone) is active, those commands would act
+        // on that device's playback. Explicit playback activates Soloist first.
+        if let Err(error) = backend.wait_for_auth().await {
+            backend.shutdown().await;
+            return Err(error);
+        }
         Ok(backend)
+    }
+
+    /// The configuration this process was started with.
+    pub fn config(&self) -> &SoloistConfig {
+        &self.config
+    }
+
+    /// Stops the supervised process and waits until it has exited, so a new
+    /// Soloist can immediately take over the same data directory.
+    pub async fn shutdown(mut self) {
+        let _ = self.socket.close(None).await;
+        let _ = self._child.start_kill();
+        match timeout(Duration::from_secs(5), self._child.wait()).await {
+            Ok(_) => {}
+            Err(_) => tracing::warn!("Spotify Soloist did not exit within five seconds"),
+        }
     }
 
     async fn wait_for_auth(&mut self) -> AsyncResult<()> {
@@ -571,6 +781,25 @@ impl SoloistBackend {
             .await
     }
 
+    /// Requests Spotify's upcoming queue. The reply arrives as `queue_changed`.
+    pub async fn request_queue(&mut self) -> AsyncResult<()> {
+        self.send_command(json!({"type": "command", "command": "get_queue"}))
+            .await
+    }
+
+    /// Disables shuffle and repeat without waiting for the replies, so only
+    /// the explicitly queued lookahead follows the current track.
+    pub async fn apply_explicit_options(&mut self) -> AsyncResult<()> {
+        for command in [
+            json!({"type": "command", "command": "set_shuffle", "enabled": false}),
+            json!({"type": "command", "command": "set_repeat_track", "enabled": false}),
+            json!({"type": "command", "command": "set_repeat_context", "enabled": false}),
+        ] {
+            self.send_command(command).await?;
+        }
+        Ok(())
+    }
+
     /// Restarts the supervised Soloist process with the same stored session and configuration.
     pub async fn restart(&mut self) -> AsyncResult<()> {
         let config = self.config.clone();
@@ -682,6 +911,12 @@ impl PlaybackBackend for SoloistBackend {
         if self.needs_restart {
             self.restart().await?;
         }
+        if !self.cli_prepared {
+            // The CLI owns playback outright: take the active device and
+            // configure explicit queue control once per Soloist process.
+            self.configure_explicit_queue().await?;
+            self.cli_prepared = true;
+        }
         let already_started =
             self.next_ready && self.current_uri.as_deref() == Some(track.uri.as_str());
         self.next_ready = false;
@@ -718,6 +953,57 @@ impl PlaybackBackend for SoloistBackend {
     async fn pause_playback(&mut self) -> Result<(), PlayerError> {
         self.send_command(json!({"type": "command", "command": "pause"}))
             .await
+    }
+}
+
+#[cfg(windows)]
+mod process_job {
+    use std::sync::OnceLock;
+
+    use tokio::process::Child;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        },
+    };
+
+    /// The kill-on-close job handle, stored as an integer because raw handles
+    /// are not `Send`. It is intentionally never closed: Windows closes it
+    /// when this process exits, which terminates every assigned Soloist.
+    static JOB: OnceLock<Option<isize>> = OnceLock::new();
+
+    fn job() -> Option<HANDLE> {
+        let raw = JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(None, None).ok()?;
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .ok()?;
+            Some(job.0 as isize)
+        });
+        raw.map(|raw| HANDLE(raw as *mut _))
+    }
+
+    /// Places a freshly spawned Soloist in the kill-on-close job.
+    pub(super) fn assign(child: &Child) {
+        let Some(process) = child.raw_handle() else {
+            return;
+        };
+        let Some(job) = job() else {
+            tracing::warn!("Could not create the Soloist process job");
+            return;
+        };
+        if let Err(error) = unsafe { AssignProcessToJobObject(job, HANDLE(process as *mut _)) } {
+            tracing::warn!(%error, "Could not tie Spotify Soloist to OxyTune's lifetime");
+        }
     }
 }
 
@@ -887,6 +1173,10 @@ mod tests {
             SoloistEvent::PlaybackState {
                 status: "playing".to_owned(),
                 uri: Some("spotify:track:abc".to_owned()),
+                item: Some(SoloistItem {
+                    uri: "spotify:track:abc".to_owned(),
+                    ..SoloistItem::default()
+                }),
                 position: PlaybackPosition {
                     position_ms: 45000,
                     timestamp_ms: 1747654321000,
@@ -894,6 +1184,7 @@ mod tests {
                 },
                 volume: Some(65),
                 is_active: true,
+                options: PlaybackOptions::default(),
             }
         );
 
@@ -925,5 +1216,90 @@ mod tests {
                 command: "seek".to_owned()
             }
         );
+    }
+    #[test]
+    fn item_metadata_and_queue_sources_are_parsed() {
+        let item = json!({
+            "uri": "spotify:track:xyz",
+            "entity_type": "track",
+            "decorations": {
+                "identity": {"name": "Song"},
+                "visual_identity": {"cover": [
+                    {"url": "https://i.scdn.co/image/small", "size": "small"},
+                    {"url": "https://i.scdn.co/image/large", "size": "large"},
+                    {"url": "https://i.scdn.co/image/xlarge", "size": "xlarge"}
+                ]}
+            },
+            "parent": {"entity": {"uri": "spotify:album:a", "decorations": {"identity": {"name": "Album"}}}},
+            "creators": [
+                {"entity": {"uri": "spotify:artist:1", "decorations": {"identity": {"name": "One"}}}},
+                {"entity": {"uri": "spotify:artist:2", "decorations": {"identity": {"name": "Two"}}}}
+            ],
+            "playback": {"duration_ms": 123000}
+        });
+        let expected = SoloistItem {
+            uri: "spotify:track:xyz".to_owned(),
+            title: "Song".to_owned(),
+            artists: vec!["One".to_owned(), "Two".to_owned()],
+            album: "Album".to_owned(),
+            cover_url: Some("https://i.scdn.co/image/xlarge".to_owned()),
+            duration_ms: 123000,
+        };
+        assert_eq!(
+            parse_event(&json!({"type": "track_changed", "item": item.clone()})),
+            SoloistEvent::TrackChanged {
+                uri: Some("spotify:track:xyz".to_owned()),
+                item: Some(expected.clone()),
+            }
+        );
+
+        let queue = parse_event(&json!({
+            "type": "queue_changed",
+            "previous": [],
+            "upcoming": [
+                {"uid": "q1", "source": "queue", "item": item},
+                {"uid": "c1", "source": "context", "item": {"uri": "spotify:track:ctx"}},
+                {"uid": "broken", "source": "queue"}
+            ]
+        }));
+        let SoloistEvent::QueueChanged { upcoming } = queue else {
+            panic!("expected a queue event");
+        };
+        assert_eq!(upcoming.len(), 2);
+        assert!(upcoming[0].is_user_queued());
+        assert_eq!(upcoming[0].item, expected);
+        assert!(!upcoming[1].is_user_queued());
+        assert_eq!(upcoming[1].item.uri, "spotify:track:ctx");
+    }
+
+    #[test]
+    fn playback_options_detect_explicit_queue_control() {
+        let SoloistEvent::PlaybackState { options, .. } = parse_event(&json!({
+            "type": "playback_state",
+            "status": "paused",
+            "options": {"shuffle": false, "repeat": "context"}
+        })) else {
+            panic!("expected a playback state");
+        };
+        assert_eq!(options.shuffle, Some(false));
+        assert!(!options.is_explicit());
+        let explicit = PlaybackOptions {
+            shuffle: Some(false),
+            repeat: Some("off".to_owned()),
+        };
+        assert!(explicit.is_explicit());
+        assert!(!PlaybackOptions::default().is_explicit());
+    }
+
+    #[test]
+    fn only_the_process_identity_decides_soloist_reuse() {
+        let base = SoloistConfig::new("soloist.exe", "data", "cache");
+        let mut louder = base.clone();
+        louder.initial_volume = Some(80);
+        assert!(base.same_process(&louder));
+        let moved = SoloistConfig::new("soloist.exe", "other-data", "cache");
+        assert!(!base.same_process(&moved));
+        let renamed = SoloistConfig::new("other\\soloist.exe", "data", "cache");
+        assert!(!base.same_process(&renamed));
     }
 }

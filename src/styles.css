@@ -1847,6 +1847,22 @@ kbd {
   line-height: 1.35;
 }
 
+.spotify-queue {
+  margin: 0 0 18px;
+}
+
+.queue-row.is-static .queue-main {
+  cursor: default;
+}
+
+.queue-row.is-static .queue-main:hover {
+  background: transparent;
+}
+
+.spotify-queue-hint {
+  margin: 9px 2px 0;
+}
+
 .queue-row-actions {
   display: flex;
   flex: 0 0 auto;

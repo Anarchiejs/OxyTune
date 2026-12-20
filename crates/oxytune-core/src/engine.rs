@@ -4,8 +4,14 @@
 //! keeps the latest player state for `get_state`, accepts control commands
 //! from the UI/tray, follows Soloist events continuously, and merges playlist
 //! changes into the remaining queue without disturbing the current track.
+//!
+//! OxyTune shares the Spotify Connect session with the user's other Spotify
+//! apps. While another device is active the engine only observes; when a
+//! phone starts a track or queues tracks on the OxyTune device, the engine
+//! follows them and returns to its own playlist once they are done.
 
 use std::{
+    collections::HashSet,
     fs,
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -21,11 +27,36 @@ use tokio::{
 use crate::{
     auth::Authenticator,
     player::sync_error_stops_polling,
-    playlist::PlaylistTrack,
+    playlist::{load_track, PlaylistTrack},
     queue::{QueueSyncReport, QueuedTrack, ShuffledQueue},
-    soloist::{PlaybackPosition, SoloistBackend, SoloistConfig, SoloistEvent},
+    soloist::{
+        PlaybackOptions, PlaybackPosition, QueueEntry, SoloistBackend, SoloistConfig, SoloistEvent,
+        SoloistItem,
+    },
     sync::{PlaylistChangeSource, PlaylistSync},
 };
+
+/// How long before the end of a track OxyTune queues its next track in
+/// Soloist. Queueing late keeps Spotify's shared queue clean: a manual jump
+/// earlier in the track leaves no stale OxyTune entry behind.
+const LOOKAHEAD_LEAD_MS: u64 = 15_000;
+/// Right after launch, a restored Soloist session that starts playing by
+/// itself is silenced. Later activations come from the user's other apps.
+const STARTUP_GUARD: Duration = Duration::from_secs(4);
+/// Volume reports that differ from a value just requested by OxyTune are
+/// echoes of earlier slider positions and are ignored for this long.
+const VOLUME_ECHO_WINDOW: Duration = Duration::from_millis(1500);
+/// Minimum delay between two periodic writes of the playback session file.
+const SAVE_INTERVAL: Duration = Duration::from_secs(3);
+/// A device-inactive report this soon after OxyTune requested playback is
+/// treated as part of the activation handshake, not as a device switch.
+const ACTIVATION_GRACE: Duration = Duration::from_secs(5);
+/// Distance from the end of a track inside which an unannounced track change
+/// or an idle report is treated as the natural end of that track.
+const NEAR_END_MS: u64 = 5_000;
+/// A `queue_changed` received this shortly before a track change may already
+/// describe the queue after that change.
+const QUEUE_REORDER_WINDOW: Duration = Duration::from_millis(1500);
 
 /// Track metadata sent to the front end and used for cover-art lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,68 +92,26 @@ impl From<&PlaylistTrack> for NowPlaying {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{pending_start_matches, EngineHandle, EngineInit};
-    use crate::{
-        auth::{AuthConfig, Authenticator},
-        soloist::SoloistConfig,
-    };
-
-    #[test]
-    fn playback_state_confirms_start_only_for_the_requested_uri() {
-        assert!(pending_start_matches(
-            Some("spotify:track:abc"),
-            Some("spotify:track:abc")
-        ));
-        assert!(!pending_start_matches(
-            Some("spotify:track:abc"),
-            Some("spotify:track:def")
-        ));
-        assert!(!pending_start_matches(Some("spotify:track:abc"), None));
-        assert!(!pending_start_matches(None, Some("spotify:track:abc")));
-        assert!(!pending_start_matches(None, None));
-    }
-
-    #[tokio::test]
-    async fn empty_playlist_enters_setup_without_starting_soloist() {
-        let dir = std::env::temp_dir().join(format!("oxytune-engine-setup-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let auth = Authenticator::new(AuthConfig::new(
-            "preview-client",
-            "http://127.0.0.1:8888/callback",
-            dir.join("token.json"),
-        ))
-        .unwrap();
-        let init = EngineInit {
-            authenticator: auth,
-            soloist: SoloistConfig::new(
-                dir.join("soloist.exe"),
-                dir.join("soloist-data"),
-                dir.join("soloist-cache"),
-            ),
-            playlist: String::new(),
-            poll_interval: std::time::Duration::from_secs(90),
-            resume_on_launch: true,
-            remember_volume: true,
-            state_path: dir.join("playback-state.json"),
-            shuffle_enabled: true,
-        };
-        let handle = EngineHandle::spawn(init);
-        let mut entered_setup = false;
-        for _ in 0..100 {
-            if handle.snapshot().status == "setup" {
-                entered_setup = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+impl From<&SoloistItem> for NowPlaying {
+    fn from(item: &SoloistItem) -> Self {
+        Self {
+            id: uri_id(&item.uri),
+            uri: item.uri.clone(),
+            title: if item.title.is_empty() {
+                "Spotify track".to_owned()
+            } else {
+                item.title.clone()
+            },
+            artists: item.artists.clone(),
+            album: item.album.clone(),
+            cover_url: item.cover_url.clone(),
+            duration_ms: item.duration_ms,
         }
-        assert!(entered_setup, "engine should enter the setup state");
-        assert!(handle.snapshot().track.is_none());
-        assert!(handle.play_pause().await.is_err());
-        handle.shutdown().await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+fn uri_id(uri: &str) -> String {
+    uri.rsplit(':').next().unwrap_or_default().to_owned()
 }
 
 /// The active sleep timer, represented without per-second backend wakeups.
@@ -146,7 +135,7 @@ pub struct PlayerState {
     pub status: String,
     /// Fatal startup/backend error shown by the interface, if any.
     pub error: Option<String>,
-    /// Current shuffled track (also present while paused at startup).
+    /// Current track (also present while paused at startup).
     pub track: Option<NowPlaying>,
     /// Last known playback position in milliseconds.
     pub position_ms: u64,
@@ -174,6 +163,12 @@ pub struct PlayerState {
     pub shuffle_enabled: bool,
     /// Active sleep timer (duration deadline or remaining track boundaries).
     pub sleep_timer: Option<SleepTimerStatus>,
+    /// Whether the current track was chosen from another Spotify app (for
+    /// example a phone) instead of OxyTune's playlist.
+    pub from_spotify: bool,
+    /// Tracks waiting in Spotify's queue that another Spotify app added; they
+    /// play before OxyTune's playlist resumes.
+    pub spotify_queue: Vec<NowPlaying>,
 }
 
 impl PlayerState {
@@ -195,6 +190,8 @@ impl PlayerState {
             sync_enabled: true,
             shuffle_enabled: true,
             sleep_timer: None,
+            from_spotify: false,
+            spotify_queue: Vec::new(),
         }
     }
 
@@ -230,8 +227,8 @@ pub struct EngineInit {
     /// Resume the saved playing track/position on this initialization.
     ///
     /// The desktop startup sets this from the user's "Resume playback on
-    /// launch" setting. A settings-driven engine reconfigure sets it to false
-    /// so reloading a playlist does not unexpectedly auto-play.
+    /// launch" setting. A settings-driven reconfigure passes false; the engine
+    /// itself resumes the current track when the playlist did not change.
     pub resume_on_launch: bool,
     /// Remember and restore output volume through `state_path`.
     pub remember_volume: bool,
@@ -261,6 +258,11 @@ enum EngineCommand {
     SetSleepDuration(u32, oneshot::Sender<Result<(), String>>),
     SetSleepTracks(u32, oneshot::Sender<Result<(), String>>),
     ClearSleepTimer(oneshot::Sender<Result<(), String>>),
+    UpdatePreferences {
+        remember_volume: bool,
+        poll_interval: Duration,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Retry(oneshot::Sender<Result<(), String>>),
     Reconfigure(Box<EngineInit>, oneshot::Sender<Result<(), String>>),
     Shutdown(oneshot::Sender<Result<(), String>>),
@@ -409,19 +411,36 @@ impl EngineHandle {
         self.request(EngineCommand::ClearSleepTimer).await
     }
 
+    /// Applies preferences that do not require reloading the playlist or
+    /// restarting Soloist, without interrupting playback.
+    pub async fn update_preferences(
+        &self,
+        remember_volume: bool,
+        poll_interval: Duration,
+    ) -> Result<(), String> {
+        self.request(|reply| EngineCommand::UpdatePreferences {
+            remember_volume,
+            poll_interval,
+            reply,
+        })
+        .await
+    }
+
     /// Reinitializes the engine after a startup or backend error.
     pub async fn retry(&self) -> Result<(), String> {
         self.request(EngineCommand::Retry).await
     }
 
-    /// Replaces the engine configuration and reinitializes the playlist/Soloist
-    /// session in the same actor. Current playback is stopped first.
+    /// Replaces the engine configuration and reloads the playlist in the same
+    /// actor. The running Soloist is kept when its process settings did not
+    /// change. A new playlist starts playing if music was playing; with the
+    /// same playlist, the current track resumes where it was.
     pub async fn reconfigure(&self, init: EngineInit) -> Result<(), String> {
         self.request(|reply| EngineCommand::Reconfigure(Box::new(init), reply))
             .await
     }
 
-    /// Stops playback, kills the supervised Soloist daemon, and ends the actor.
+    /// Stops playback, stops the supervised Soloist daemon, and ends the actor.
     pub async fn shutdown(&self) -> Result<(), String> {
         self.request(EngineCommand::Shutdown).await
     }
@@ -449,15 +468,106 @@ fn pending_start_matches(pending_uri: Option<&str>, state_uri: Option<&str>) -> 
     matches!((pending_uri, state_uri), (Some(pending), Some(current)) if pending == current)
 }
 
+/// How the engine reacts when Spotify starts a track OxyTune did not request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalChange {
+    /// Spotify moved on to its own context or autoplay: continue OxyTune's playlist.
+    ResumePlaylist,
+    /// Another Spotify app chose this track. `natural` is true when it came
+    /// from Spotify's queue at the end of the previous track.
+    Follow { natural: bool },
+}
+
+/// Classifies an unrequested track change using the queue Spotify reported
+/// before it. A change to the queue's front is a natural advance: a track
+/// added to the queue by another app is followed, anything else (context or
+/// autoplay) hands playback back to OxyTune. A track that was not next was
+/// picked on purpose in another app, unless the previous track was just
+/// ending and Spotify's queue is unknown.
+fn classify_external_change(
+    uri: &str,
+    upcoming: &[QueueEntry],
+    earlier_upcoming: Option<&[QueueEntry]>,
+    near_end: bool,
+) -> ExternalChange {
+    let front = upcoming
+        .first()
+        .filter(|entry| entry.item.uri == uri)
+        .or_else(|| {
+            earlier_upcoming
+                .and_then(<[QueueEntry]>::first)
+                .filter(|entry| entry.item.uri == uri)
+        });
+    match front {
+        Some(entry) if entry.is_user_queued() => ExternalChange::Follow { natural: true },
+        Some(_) => ExternalChange::ResumePlaylist,
+        None if near_end && upcoming.is_empty() => ExternalChange::ResumePlaylist,
+        None => ExternalChange::Follow { natural: false },
+    }
+}
+
+/// Entries of Spotify's queue that another app added: user-queued entries
+/// minus OxyTune's own pending lookahead and stale lookaheads.
+fn foreign_queue<'a>(
+    upcoming: &'a [QueueEntry],
+    stale: &[String],
+    lookahead: Option<&str>,
+) -> Vec<&'a QueueEntry> {
+    let mut excluded: Vec<&str> = stale.iter().map(String::as_str).collect();
+    excluded.extend(lookahead);
+    upcoming
+        .iter()
+        .filter(|entry| entry.is_user_queued())
+        .filter(|entry| {
+            if let Some(index) = excluded.iter().position(|uri| *uri == entry.item.uri) {
+                excluded.swap_remove(index);
+                false
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+/// On the first queue report of a session, treats queued playlist tracks and
+/// lookaheads carried over from the previous session as OxyTune's own stale
+/// lookaheads (Soloist cannot remove queue entries).
+fn adopt_stale(
+    user_queued: &[String],
+    carried: &[String],
+    playlist: &HashSet<&str>,
+) -> Vec<String> {
+    user_queued
+        .iter()
+        .filter(|uri| carried.contains(uri) || playlist.contains(uri.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// State handed from one engine session to the next across a reconfigure.
+#[derive(Default)]
+struct SessionCarry {
+    backend: Option<SoloistBackend>,
+    stale_queued: Vec<String>,
+    autoplay: bool,
+    resume: bool,
+    volume: Option<u8>,
+}
+
 async fn engine_actor(
     mut init: EngineInit,
     mut commands: mpsc::UnboundedReceiver<EngineCommand>,
     state_tx: watch::Sender<PlayerState>,
 ) {
+    let mut carry = SessionCarry::default();
     loop {
         if init.playlist.trim().is_empty() {
+            if let Some(backend) = carry.backend.take() {
+                backend.shutdown().await;
+            }
+            carry = SessionCarry::default();
             state_tx.send_replace(PlayerState::setup());
-            match wait_for_retry(&mut commands).await {
+            match wait_for_retry(&mut commands, &mut init).await {
                 RetryWait::Retry => continue,
                 RetryWait::Reconfigure(next_init) => {
                     init = *next_init;
@@ -467,28 +577,67 @@ async fn engine_actor(
             }
         }
         state_tx.send_replace(PlayerState::starting());
-        match ConnectedEngine::initialize(&init, state_tx.clone()).await {
-            Ok(mut engine) => match engine.run(&mut commands).await {
-                SessionExit::Shutdown => return,
-                SessionExit::Retry => continue,
-                SessionExit::Reconfigure(next_init) => {
-                    init = *next_init;
-                    continue;
+        match ConnectedEngine::initialize(&init, state_tx.clone(), std::mem::take(&mut carry)).await
+        {
+            Ok(mut engine) => {
+                let exit = engine.run(&mut commands).await;
+                let final_state = engine.state.clone();
+                let (backend, stale_queued) = engine.into_parts();
+                match exit {
+                    SessionExit::Shutdown => {
+                        backend.shutdown().await;
+                        return;
+                    }
+                    SessionExit::Retry => {
+                        backend.shutdown().await;
+                        continue;
+                    }
+                    SessionExit::Reconfigure {
+                        init: next_init,
+                        autoplay,
+                        resume,
+                    } => {
+                        // Keep Soloist running when only the playlist or Web
+                        // API connection changed: restarting it would need the
+                        // old process to release its data directory first and
+                        // drops the Spotify Connect session.
+                        carry = if backend.config().same_process(&next_init.soloist) {
+                            SessionCarry {
+                                backend: Some(backend),
+                                stale_queued,
+                                autoplay,
+                                resume,
+                                volume: Some(final_state.volume),
+                            }
+                        } else {
+                            backend.shutdown().await;
+                            SessionCarry {
+                                autoplay,
+                                resume,
+                                ..SessionCarry::default()
+                            }
+                        };
+                        init = *next_init;
+                        continue;
+                    }
+                    SessionExit::Fatal(message) => {
+                        tracing::warn!(error = %message, "Desktop playback engine stopped");
+                        backend.shutdown().await;
+                        let mut state = final_state;
+                        state.status = "error".to_owned();
+                        state.error = Some(message);
+                        state.speed = 0.0;
+                        state_tx.send_replace(state);
+                    }
                 }
-                SessionExit::Fatal(message) => {
-                    let mut state = engine.state.clone();
-                    state.status = "error".to_owned();
-                    state.error = Some(message);
-                    state.speed = 0.0;
-                    state_tx.send_replace(state);
-                }
-            },
+            }
             Err(message) => {
+                tracing::warn!(error = %message, "Desktop playback engine could not start");
                 state_tx.send_replace(PlayerState::error(message));
             }
         }
 
-        match wait_for_retry(&mut commands).await {
+        match wait_for_retry(&mut commands, &mut init).await {
             RetryWait::Retry => continue,
             RetryWait::Reconfigure(next_init) => {
                 init = *next_init;
@@ -505,7 +654,10 @@ enum RetryWait {
     Shutdown,
 }
 
-async fn wait_for_retry(commands: &mut mpsc::UnboundedReceiver<EngineCommand>) -> RetryWait {
+async fn wait_for_retry(
+    commands: &mut mpsc::UnboundedReceiver<EngineCommand>,
+    init: &mut EngineInit,
+) -> RetryWait {
     loop {
         match commands.recv().await {
             Some(EngineCommand::Retry(reply)) => {
@@ -519,6 +671,15 @@ async fn wait_for_retry(commands: &mut mpsc::UnboundedReceiver<EngineCommand>) -
             Some(EngineCommand::Shutdown(reply)) => {
                 let _ = reply.send(Ok(()));
                 return RetryWait::Shutdown;
+            }
+            Some(EngineCommand::UpdatePreferences {
+                remember_volume,
+                poll_interval,
+                reply,
+            }) => {
+                init.remember_volume = remember_volume;
+                init.poll_interval = poll_interval;
+                let _ = reply.send(Ok(()));
             }
             Some(
                 EngineCommand::PlayPause(reply)
@@ -557,7 +718,11 @@ async fn wait_for_retry(commands: &mut mpsc::UnboundedReceiver<EngineCommand>) -
 enum SessionExit {
     Shutdown,
     Retry,
-    Reconfigure(Box<EngineInit>),
+    Reconfigure {
+        init: Box<EngineInit>,
+        autoplay: bool,
+        resume: bool,
+    },
     Fatal(String),
 }
 
@@ -566,6 +731,9 @@ enum RunWake {
     Event(Result<SoloistEvent, crate::player::PlayerError>),
     Timer,
     SleepTimer,
+    Lookahead,
+    Save,
+    Metadata(String, Result<PlaylistTrack, String>),
 }
 
 struct ConnectedEngine {
@@ -574,21 +742,49 @@ struct ConnectedEngine {
     rng: StdRng,
     sync: PlaylistSync,
     sync_stopped: bool,
+    poll_interval: Duration,
+    next_poll: Instant,
+    playlist_setting: String,
+    connected_at: Instant,
+    /// OxyTune's lookahead currently waiting in Spotify's queue.
     expected_next_uri: Option<String>,
+    /// Earlier OxyTune lookaheads still in Spotify's queue after a manual jump.
+    stale_queued: Vec<String>,
+    adopt_initial_queue: bool,
+    spotify_upcoming: Vec<QueueEntry>,
+    earlier_upcoming: Vec<QueueEntry>,
+    upcoming_changed_at: Option<Instant>,
+    lookahead_deadline: Option<Instant>,
+    /// Soloist does not always know a followed track's artists/duration;
+    /// those are then looked up once with the Web API, off the actor.
+    authenticator: Authenticator,
+    metadata_tx: mpsc::UnboundedSender<(String, Result<PlaylistTrack, String>)>,
+    metadata_rx: mpsc::UnboundedReceiver<(String, Result<PlaylistTrack, String>)>,
+    metadata_requested_for: Option<String>,
+    /// Track for which OxyTune deliberately queued no lookahead (Spotify's
+    /// queue from another app plays first).
+    lookahead_skipped_for: Option<String>,
+    /// The current track was chosen from another Spotify app.
+    remote: bool,
     awaiting_start: Option<String>,
+    start_requested_at: Option<Instant>,
     soloist_uri: Option<String>,
     soloist_status: String,
+    state_request_pending: bool,
+    options_explicit: bool,
     has_started_playback: bool,
     state: PlayerState,
     state_tx: watch::Sender<PlayerState>,
     state_path: PathBuf,
     remember_volume: bool,
+    volume_request: Option<(u8, Instant)>,
     resume_after_start: Option<u64>,
     prepared_resume_position: u64,
     last_saved_at: Instant,
     last_saved_uri: Option<String>,
     last_saved_status: String,
     last_saved_volume: u8,
+    save_deadline: Option<Instant>,
     sleep_timer: Option<SleepTimerStatus>,
     sleep_deadline: Option<Instant>,
     sleep_pause_pending: bool,
@@ -598,60 +794,68 @@ impl ConnectedEngine {
     async fn initialize(
         init: &EngineInit,
         state_tx: watch::Sender<PlayerState>,
+        carry: SessionCarry,
     ) -> Result<Self, String> {
         let started = Instant::now();
         let saved = read_saved_state(&init.state_path);
-        let starting_volume = if init.remember_volume {
-            saved
-                .as_ref()
-                .and_then(|saved| saved.volume)
-                .unwrap_or(40)
-                .min(100)
-        } else {
-            40
-        };
+        let resume = init.resume_on_launch || carry.resume;
+        let starting_volume = carry
+            .volume
+            .unwrap_or_else(|| {
+                if init.remember_volume {
+                    saved.as_ref().and_then(|saved| saved.volume).unwrap_or(40)
+                } else {
+                    40
+                }
+            })
+            .min(100);
 
         // Playlist loading is network-bound while Soloist startup is mostly
         // process startup and Spotify Connect login. Run them together so the
         // engine is ready in max(playlist, Soloist) instead of their sum.
-        // Soloist is silenced as soon as it connects, without waiting for the
-        // playlist, so a restored session cannot keep playing during loading.
+        // Soloist is not activated here: if another device is playing, OxyTune
+        // must not take over or pause it until the user asks for playback.
         let playlist_future = PlaylistSync::initialize(
             init.authenticator.clone(),
             &init.playlist,
             init.poll_interval,
         );
-        let soloist_future = async {
-            let mut backend = SoloistBackend::connect(init.soloist.clone())
-                .await
-                .map_err(|error| format!("Could not start Spotify Soloist: {error}"))?;
-            // A restored Soloist session can resume its previous Spotify
-            // playback. Stop that so OxyTune's prepared queue is the single
-            // source of truth, then ask for active-device state and apply the
-            // remembered volume.
-            backend
-                .pause()
-                .await
-                .map_err(|error| format!("Could not control Spotify Soloist: {error}"))?;
-            backend
-                .request_state()
-                .await
-                .map_err(|error| format!("Could not query Spotify Soloist: {error}"))?;
-            backend
-                .set_volume(starting_volume)
-                .await
-                .map_err(|error| format!("Could not set Spotify Soloist volume: {error}"))?;
+        let mut soloist_config = init.soloist.clone();
+        soloist_config.initial_volume = Some(starting_volume);
+        let existing = carry.backend;
+        let soloist_future = async move {
+            let mut backend = match existing {
+                Some(backend) => backend,
+                None => SoloistBackend::connect(soloist_config)
+                    .await
+                    .map_err(|error| format!("Could not start Spotify Soloist: {error}"))?,
+            };
+            let requested = match backend.request_state().await {
+                Ok(()) => backend.request_queue().await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = requested {
+                backend.shutdown().await;
+                return Err(format!("Could not query Spotify Soloist: {error}"));
+            }
             Ok::<SoloistBackend, String>(backend)
         };
         let (playlist_result, soloist_result) = tokio::join!(playlist_future, soloist_future);
-        let (sync, loaded) =
-            playlist_result.map_err(|error| format!("Could not load your playlist: {error}"))?;
-        if loaded.tracks.is_empty() {
-            return Err(format!(
-                "Playlist {} contains no regular Spotify tracks to play.",
-                loaded.playlist_id
-            ));
-        }
+        let (sync, loaded) = match playlist_result {
+            Ok(loaded) if !loaded.1.tracks.is_empty() => loaded,
+            outcome => {
+                if let Ok(backend) = soloist_result {
+                    backend.shutdown().await;
+                }
+                return Err(match outcome {
+                    Ok((_, loaded)) => format!(
+                        "Playlist {} contains no regular Spotify tracks to play.",
+                        loaded.playlist_id
+                    ),
+                    Err(error) => format!("Could not load your playlist: {error}"),
+                });
+            }
+        };
         let backend = soloist_result?;
 
         let mut rng = StdRng::from_entropy();
@@ -662,9 +866,9 @@ impl ConnectedEngine {
             .next(&mut rng)
             .ok_or_else(|| "The playlist became empty before playback could start.".to_owned())?;
         let mut prepared_resume_position = 0_u64;
-        let mut auto_play = false;
+        let mut auto_play = carry.autoplay;
         let mut resumed_saved = false;
-        if init.resume_on_launch {
+        if resume && !carry.autoplay {
             if let Some(saved) = &saved {
                 if let Some(uri) = &saved.last_track_uri {
                     if queue.resume_at_uri(uri) {
@@ -708,27 +912,50 @@ impl ConnectedEngine {
             "Desktop playback engine is ready"
         );
 
+        let now = Instant::now();
+        let (metadata_tx, metadata_rx) = mpsc::unbounded_channel();
         let mut engine = Self {
             backend,
             queue,
             rng,
             sync,
             sync_stopped: false,
+            poll_interval: init.poll_interval,
+            next_poll: now + init.poll_interval,
+            playlist_setting: init.playlist.clone(),
+            connected_at: now,
             expected_next_uri: None,
+            stale_queued: carry.stale_queued,
+            adopt_initial_queue: true,
+            spotify_upcoming: Vec::new(),
+            earlier_upcoming: Vec::new(),
+            upcoming_changed_at: None,
+            lookahead_deadline: None,
+            authenticator: init.authenticator.clone(),
+            metadata_tx,
+            metadata_rx,
+            metadata_requested_for: None,
+            lookahead_skipped_for: None,
+            remote: false,
             awaiting_start: None,
+            start_requested_at: None,
             soloist_uri: None,
             soloist_status: String::new(),
+            state_request_pending: true,
+            options_explicit: false,
             has_started_playback: false,
             state,
             state_tx,
             state_path: init.state_path.clone(),
             remember_volume: init.remember_volume,
+            volume_request: None,
             resume_after_start: None,
             prepared_resume_position,
-            last_saved_at: Instant::now(),
+            last_saved_at: now,
             last_saved_uri: None,
             last_saved_status: String::new(),
             last_saved_volume: 0,
+            save_deadline: None,
             sleep_timer: None,
             sleep_deadline: None,
             sleep_pause_pending: false,
@@ -739,28 +966,42 @@ impl ConnectedEngine {
                 .current()
                 .cloned()
                 .ok_or_else(|| "The resumed track disappeared before playback.".to_owned())?;
-            engine
-                .start_entry_at(entry, prepared_resume_position)
-                .await?;
+            if let Err(error) = engine.start_entry_at(entry, prepared_resume_position).await {
+                engine.backend.shutdown().await;
+                return Err(error);
+            }
         } else {
             engine.maybe_save_state(true);
         }
         Ok(engine)
     }
 
+    /// Returns the Soloist process and every OxyTune lookahead that is still
+    /// in Spotify's queue, for the next session.
+    fn into_parts(self) -> (SoloistBackend, Vec<String>) {
+        let mut stale = self.stale_queued;
+        stale.extend(self.expected_next_uri);
+        (self.backend, stale)
+    }
+
     async fn run(&mut self, commands: &mut mpsc::UnboundedReceiver<EngineCommand>) -> SessionExit {
-        let poll_interval = self.sync.poll_interval();
-        let mut next_poll = Instant::now() + poll_interval;
         loop {
             let sync_enabled = !self.sync_stopped;
+            let next_poll = self.next_poll;
             let sleep_deadline = self.sleep_deadline;
+            let lookahead_deadline = self.lookahead_deadline;
+            let save_deadline = self.save_deadline;
             let wake = {
                 let backend = &mut self.backend;
+                let metadata_rx = &mut self.metadata_rx;
                 tokio::select! {
                     command = commands.recv() => RunWake::Command(command),
                     event = backend.next_event() => RunWake::Event(event),
                     _ = sleep_until(next_poll), if sync_enabled => RunWake::Timer,
                     _ = sleep_until(sleep_deadline.unwrap_or_else(Instant::now)), if sleep_deadline.is_some() => RunWake::SleepTimer,
+                    _ = sleep_until(lookahead_deadline.unwrap_or_else(Instant::now)), if lookahead_deadline.is_some() => RunWake::Lookahead,
+                    _ = sleep_until(save_deadline.unwrap_or_else(Instant::now)), if save_deadline.is_some() => RunWake::Save,
+                    Some((uri, result)) = metadata_rx.recv() => RunWake::Metadata(uri, result),
                 }
             };
 
@@ -823,21 +1064,41 @@ impl ConnectedEngine {
                     EngineCommand::ClearSleepTimer(reply) => {
                         let _ = reply.send(self.handle_clear_sleep_timer());
                     }
+                    EngineCommand::UpdatePreferences {
+                        remember_volume,
+                        poll_interval,
+                        reply,
+                    } => {
+                        self.remember_volume = remember_volume;
+                        if poll_interval != self.poll_interval {
+                            self.poll_interval = poll_interval;
+                            self.next_poll = Instant::now() + poll_interval;
+                        }
+                        self.maybe_save_state(true);
+                        let _ = reply.send(Ok(()));
+                    }
                     EngineCommand::Retry(reply) => {
                         let _ = reply.send(Ok(()));
                         self.maybe_save_state(true);
-                        let _ = self.backend.pause().await;
+                        self.pause_if_playing_here().await;
                         return SessionExit::Retry;
                     }
                     EngineCommand::Reconfigure(next_init, reply) => {
+                        let playlist_changed =
+                            next_init.playlist.trim() != self.playlist_setting.trim();
+                        let was_playing = self.is_playing_here();
                         self.maybe_save_state(true);
-                        let _ = self.backend.pause().await;
+                        self.pause_if_playing_here().await;
                         let _ = reply.send(Ok(()));
-                        return SessionExit::Reconfigure(next_init);
+                        return SessionExit::Reconfigure {
+                            init: next_init,
+                            autoplay: playlist_changed && was_playing,
+                            resume: !playlist_changed,
+                        };
                     }
                     EngineCommand::Shutdown(reply) => {
                         self.maybe_save_state(true);
-                        let _ = self.backend.pause().await;
+                        self.pause_if_playing_here().await;
                         let _ = reply.send(Ok(()));
                         return SessionExit::Shutdown;
                     }
@@ -853,7 +1114,7 @@ impl ConnectedEngine {
                     ));
                 }
                 RunWake::Timer => {
-                    next_poll = Instant::now() + poll_interval;
+                    self.next_poll = Instant::now() + self.poll_interval;
                     self.check_sync(self.expected_next_uri.is_some()).await;
                 }
                 RunWake::SleepTimer => {
@@ -863,7 +1124,29 @@ impl ConnectedEngine {
                         }
                     }
                 }
+                RunWake::Lookahead => {
+                    if let Err(error) = self.queue_lookahead().await {
+                        return SessionExit::Fatal(error);
+                    }
+                }
+                RunWake::Save => {
+                    self.save_deadline = None;
+                    self.maybe_save_state(true);
+                }
+                RunWake::Metadata(uri, result) => self.apply_looked_up_metadata(&uri, result),
             }
+        }
+    }
+
+    fn is_playing_here(&self) -> bool {
+        self.state.is_active && matches!(self.state.status.as_str(), "playing" | "buffering")
+    }
+
+    /// Pauses Soloist only when it is the active device: a pause sent while a
+    /// phone is active would pause the phone.
+    async fn pause_if_playing_here(&mut self) {
+        if self.is_playing_here() {
+            let _ = self.backend.pause().await;
         }
     }
 
@@ -876,29 +1159,49 @@ impl ConnectedEngine {
             let elapsed = now_unix_ms().saturating_sub(self.state.position_timestamp_ms) as f64;
             position += elapsed * self.state.speed;
         }
-        position.clamp(0.0, track.duration_ms as f64).round() as u64
+        if track.duration_ms > 0 {
+            position = position.min(track.duration_ms as f64);
+        }
+        position.max(0.0).round() as u64
     }
 
-    /// Persists the small last-playback/volume session, at most every three
-    /// seconds during steady playback, and immediately on track/status/volume
-    /// changes or when `force` is set by a lifecycle command.
+    fn near_track_end(&self) -> bool {
+        let Some(track) = &self.state.track else {
+            return false;
+        };
+        track.duration_ms > 0
+            && matches!(self.state.status.as_str(), "playing" | "buffering")
+            && self.projected_position_ms() + NEAR_END_MS >= track.duration_ms
+    }
+
+    /// Persists the small last-playback/volume session: immediately on track
+    /// or status changes or when `force` is set, otherwise at most every three
+    /// seconds. A volume drag therefore never writes the file on every step.
     fn maybe_save_state(&mut self, force: bool) {
         let now = Instant::now();
-        let uri = self.state.track.as_ref().map(|track| track.uri.clone());
+        // A track chosen from another Spotify app is not part of the playlist;
+        // resume the interrupted playlist track instead.
+        let (uri, position_ms) = if self.remote {
+            (self.queue.current().map(|entry| entry.track.uri.clone()), 0)
+        } else {
+            (
+                self.state.track.as_ref().map(|track| track.uri.clone()),
+                self.projected_position_ms(),
+            )
+        };
         let status = self.state.status.clone();
-        let changed = uri != self.last_saved_uri
-            || status != self.last_saved_status
-            || self.state.volume != self.last_saved_volume;
-        if !force
-            && !changed
-            && now.saturating_duration_since(self.last_saved_at) < Duration::from_secs(3)
-        {
+        let changed = uri != self.last_saved_uri || status != self.last_saved_status;
+        if !force && !changed && now.saturating_duration_since(self.last_saved_at) < SAVE_INTERVAL {
+            if self.state.volume != self.last_saved_volume && self.save_deadline.is_none() {
+                self.save_deadline = Some(self.last_saved_at + SAVE_INTERVAL);
+            }
             return;
         }
+        self.save_deadline = None;
 
         let saved = SavedPlaybackState {
             last_track_uri: uri.clone(),
-            position_ms: self.projected_position_ms(),
+            position_ms,
             was_playing: matches!(self.state.status.as_str(), "playing" | "buffering"),
             volume: self.remember_volume.then_some(self.state.volume),
         };
@@ -931,29 +1234,59 @@ impl ConnectedEngine {
     }
 
     fn publish(&mut self) {
-        self.state.has_previous = self.queue.can_go_previous();
+        self.state.has_previous = self.remote || self.queue.can_go_previous();
         self.state.queue_len = self.queue.len();
         self.state.cycle = self.queue.cycle();
         self.state.shuffle_enabled = self.queue.shuffle_enabled();
         self.state.sleep_timer = self.sleep_timer.clone();
+        self.state.from_spotify = self.remote;
         if let Some(current) = self.queue.current() {
             self.state.cycle_position = current.position_in_cycle + 1;
             self.state.cycle_length = current.cycle_len;
         }
+        self.refresh_spotify_queue();
+        self.schedule_lookahead();
         self.state_tx.send_replace(self.state.clone());
         self.maybe_save_state(false);
     }
 
-    fn current_uri(&self) -> Option<&str> {
-        self.queue.current().map(|entry| entry.track.uri.as_str())
+    fn refresh_spotify_queue(&mut self) {
+        let foreign: Vec<NowPlaying> = foreign_queue(
+            &self.spotify_upcoming,
+            &self.stale_queued,
+            self.expected_next_uri.as_deref(),
+        )
+        .into_iter()
+        .map(|entry| NowPlaying::from(&entry.item))
+        .collect();
+        // Compare whole entries: metadata can be completed by a later report.
+        if foreign != self.state.spotify_queue {
+            self.state.spotify_queue = foreign;
+        }
+    }
+
+    fn displayed_uri(&self) -> Option<&str> {
+        self.state.track.as_ref().map(|track| track.uri.as_str())
     }
 
     fn is_soloist_on_current(&self) -> bool {
-        self.soloist_uri.is_some() && self.soloist_uri.as_deref() == self.current_uri()
+        self.soloist_uri.is_some() && self.soloist_uri.as_deref() == self.displayed_uri()
+    }
+
+    fn start_is_fresh(&self) -> bool {
+        self.start_requested_at
+            .is_some_and(|requested| requested.elapsed() < ACTIVATION_GRACE)
+    }
+
+    async fn request_state_once(&mut self) {
+        if !self.state_request_pending {
+            self.state_request_pending = true;
+            let _ = self.backend.request_state().await;
+        }
     }
 
     async fn handle_play_pause(&mut self) -> Result<(), String> {
-        if matches!(self.state.status.as_str(), "playing" | "buffering") {
+        if self.is_playing_here() {
             return self
                 .backend
                 .pause()
@@ -964,17 +1297,7 @@ impl ConnectedEngine {
             return Ok(());
         }
 
-        let Some(current) = self.queue.current().cloned() else {
-            return Err("There is no track in the queue.".to_owned());
-        };
-
-        if self.soloist_status == "paused"
-            && self.soloist_uri.as_deref() == Some(current.track.uri.as_str())
-        {
-            self.backend
-                .activate()
-                .await
-                .map_err(|error| error.to_string())?;
+        if self.state.is_active && self.soloist_status == "paused" && self.is_soloist_on_current() {
             return self
                 .backend
                 .resume()
@@ -982,7 +1305,16 @@ impl ConnectedEngine {
                 .map_err(|error| error.to_string());
         }
 
-        let start_at = self.prepared_resume_position;
+        // Not active here (another device took over, or nothing started yet):
+        // take playback back and start OxyTune's prepared track where it was.
+        let Some(current) = self.queue.current().cloned() else {
+            return Err("There is no track in the queue.".to_owned());
+        };
+        let start_at = if self.remote {
+            0
+        } else {
+            self.prepared_resume_position
+        };
         self.start_entry_at(current, start_at).await
     }
 
@@ -995,16 +1327,28 @@ impl ConnectedEngine {
     }
 
     async fn handle_previous(&mut self) -> Result<(), String> {
+        if self.remote {
+            // Leave the track chosen in another Spotify app and go back to the
+            // playlist track it interrupted.
+            let Some(entry) = self.queue.current().cloned() else {
+                return Err("There is no track in the queue.".to_owned());
+            };
+            return self.start_entry(entry).await;
+        }
         if let Some(entry) = self.queue.previous() {
             return self.start_entry(entry).await;
         }
         // At the start of history, the conventional previous action restarts
         // the current track from the beginning.
         if self.state.track.is_some() {
-            self.backend
-                .seek(0)
-                .await
-                .map_err(|error| error.to_string())?;
+            if self.state.is_active && self.is_soloist_on_current() {
+                self.backend
+                    .seek(0)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            } else {
+                self.prepared_resume_position = 0;
+            }
             self.state.position_ms = 0;
             self.state.position_timestamp_ms = now_unix_ms();
             self.publish();
@@ -1014,13 +1358,34 @@ impl ConnectedEngine {
 
     async fn handle_set_volume(&mut self, volume: u8) -> Result<(), String> {
         let volume = volume.min(100);
-        self.backend
-            .set_volume(volume)
-            .await
-            .map_err(|error| error.to_string())?;
+        self.volume_request = Some((volume, Instant::now()));
+        // While another device is active, Soloist volume commands would act on
+        // that device. Keep the value; it is applied when OxyTune plays again.
+        if self.state.is_active {
+            self.backend
+                .set_volume(volume)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         self.state.volume = volume;
         self.publish();
         Ok(())
+    }
+
+    /// Applies a volume reported by Soloist, ignoring late echoes of earlier
+    /// values while the user is still moving the slider.
+    fn accept_reported_volume(&mut self, volume: u8) -> bool {
+        if let Some((requested, at)) = self.volume_request {
+            if at.elapsed() < VOLUME_ECHO_WINDOW && volume != requested {
+                return false;
+            }
+            self.volume_request = None;
+        }
+        if self.state.volume == volume {
+            return false;
+        }
+        self.state.volume = volume;
+        true
     }
 
     async fn handle_seek(&mut self, position_ms: u64) -> Result<(), String> {
@@ -1035,10 +1400,16 @@ impl ConnectedEngine {
         } else {
             position_ms
         };
-        self.backend
-            .seek(target)
-            .await
-            .map_err(|error| error.to_string())?;
+        if self.awaiting_start.is_some() {
+            self.resume_after_start = (target > 0).then_some(target);
+        } else if self.state.is_active && self.is_soloist_on_current() {
+            self.backend
+                .seek(target)
+                .await
+                .map_err(|error| error.to_string())?;
+        } else {
+            self.prepared_resume_position = target;
+        }
         self.state.position_ms = target;
         self.state.position_timestamp_ms = now_unix_ms();
         self.publish();
@@ -1124,8 +1495,8 @@ impl ConnectedEngine {
         // A manual Next starts a new track asynchronously; Soloist can ignore
         // an immediate pause while that start is still being processed. Keep
         // a one-shot pending flag so the playing event retries the pause.
-        self.sleep_pause_pending = self.state.status == "buffering";
-        if matches!(self.state.status.as_str(), "playing" | "buffering") {
+        self.sleep_pause_pending = self.state.is_active && self.state.status == "buffering";
+        if self.is_playing_here() {
             self.backend
                 .pause()
                 .await
@@ -1141,7 +1512,9 @@ impl ConnectedEngine {
         }
         if status == "playing" {
             self.sleep_pause_pending = false;
-            let _ = self.backend.pause().await;
+            if self.state.is_active {
+                let _ = self.backend.pause().await;
+            }
             self.publish();
         } else if status == "paused" {
             self.sleep_pause_pending = false;
@@ -1168,14 +1541,30 @@ impl ConnectedEngine {
         self.start_entry_at(entry, 0).await
     }
 
+    /// Disables shuffle/repeat once per activation so only OxyTune's explicit
+    /// lookahead follows its track. Never applied to a track chosen in another
+    /// Spotify app, whose options belong to that app.
+    async fn ensure_explicit_options(&mut self) -> Result<(), String> {
+        if self.options_explicit || self.remote || !self.state.is_active {
+            return Ok(());
+        }
+        self.backend
+            .apply_explicit_options()
+            .await
+            .map_err(|error| error.to_string())?;
+        self.options_explicit = true;
+        Ok(())
+    }
+
     /// Completes an explicitly requested start after Soloist has confirmed the
-    /// requested URI, then installs OxyTune's lookahead and applies the saved
-    /// resume position. Confirmation can arrive either as `track_changed` or as
-    /// a `playback_state` snapshot; the latter is the only signal Soloist sends
-    /// when the requested URI is already its current item (for example the
-    /// paused track restored at launch).
+    /// requested URI, then applies the saved resume position. Confirmation can
+    /// arrive either as `track_changed` or as a `playback_state` snapshot; the
+    /// latter is the only signal Soloist sends when the requested URI is
+    /// already its current item (for example the paused track restored at
+    /// launch). The lookahead is queued later, shortly before the track ends.
     async fn confirm_pending_start(&mut self, uri: String) -> Result<u64, String> {
         self.awaiting_start = None;
+        self.start_requested_at = None;
         self.has_started_playback = true;
         self.soloist_uri = Some(uri);
         let resume_position = self.resume_after_start.take().unwrap_or(0);
@@ -1185,7 +1574,9 @@ impl ConnectedEngine {
         self.state.status = "buffering".to_owned();
         self.state.error = None;
         self.publish();
-        self.prepare_next_after_start().await?;
+        // Check the snapshot on every track change before a lookahead is chosen.
+        self.check_sync(false).await;
+        self.ensure_explicit_options().await?;
         if resume_position > 0 {
             self.backend
                 .seek(resume_position)
@@ -1204,6 +1595,14 @@ impl ConnectedEngine {
     ) -> Result<(), String> {
         let uri = entry.track.uri.clone();
         let start_position_ms = start_position_ms.min(entry.track.duration_ms);
+        // Soloist cannot remove a queued entry: a lookahead that will not be
+        // reached naturally stays in Spotify's queue and is recognized later.
+        if let Some(lookahead) = self.expected_next_uri.take() {
+            self.stale_queued.push(lookahead);
+        }
+        let was_active = self.state.is_active;
+        self.remote = false;
+        self.lookahead_skipped_for = None;
         self.sleep_pause_pending = false;
         self.state.track = Some(NowPlaying::from(&entry.track));
         self.state.status = "buffering".to_owned();
@@ -1212,7 +1611,7 @@ impl ConnectedEngine {
         self.state.position_timestamp_ms = now_unix_ms();
         self.state.speed = 0.0;
         self.awaiting_start = Some(uri.clone());
-        self.expected_next_uri = None;
+        self.start_requested_at = Some(Instant::now());
         self.soloist_uri = None;
         self.soloist_status = "buffering".to_owned();
         self.resume_after_start = (start_position_ms > 0).then_some(start_position_ms);
@@ -1222,145 +1621,216 @@ impl ConnectedEngine {
             .activate()
             .await
             .map_err(|error| error.to_string())?;
+        if !was_active {
+            // Volume changes made while another device was active were kept
+            // locally; apply the current value now that OxyTune plays here.
+            self.options_explicit = false;
+            self.backend
+                .set_volume(self.state.volume)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         self.backend
             .play_uri(&uri)
             .await
             .map_err(|error| error.to_string())
     }
 
-    async fn prepare_next_after_start(&mut self) -> Result<(), String> {
-        // Check the snapshot on every track change before selecting the next
-        // lookahead for Soloist's queue.
-        self.check_sync(false).await;
-        let next = self.queue.peek_next(&mut self.rng).cloned();
-        if let Some(next) = next {
-            self.backend
-                .add_to_queue(&next.track.uri)
-                .await
-                .map_err(|error| error.to_string())?;
-            self.expected_next_uri = Some(next.track.uri);
-        } else {
-            self.expected_next_uri = None;
+    fn schedule_lookahead(&mut self) {
+        self.lookahead_deadline = None;
+        if !self.state.is_active
+            || self.awaiting_start.is_some()
+            || self.expected_next_uri.is_some()
+            || self.state.status != "playing"
+            || !self.is_soloist_on_current()
+        {
+            return;
         }
+        let Some(track) = &self.state.track else {
+            return;
+        };
+        if track.duration_ms == 0
+            || self.lookahead_skipped_for.as_deref() == Some(track.uri.as_str())
+        {
+            return;
+        }
+        let remaining = track
+            .duration_ms
+            .saturating_sub(self.projected_position_ms());
+        let wait = remaining.saturating_sub(LOOKAHEAD_LEAD_MS);
+        self.lookahead_deadline = Some(Instant::now() + Duration::from_millis(wait));
+    }
+
+    /// Queues OxyTune's next track in Soloist shortly before the current one
+    /// ends, so playback continues gaplessly into the playlist.
+    async fn queue_lookahead(&mut self) -> Result<(), String> {
+        self.lookahead_deadline = None;
+        let Some(current_uri) = self.displayed_uri().map(str::to_owned) else {
+            return Ok(());
+        };
+        let ready = self.state.is_active
+            && self.awaiting_start.is_none()
+            && self.expected_next_uri.is_none()
+            && self.state.status == "playing"
+            && self.is_soloist_on_current()
+            && self.lookahead_skipped_for.as_deref() != Some(current_uri.as_str());
+        if !ready {
+            return Ok(());
+        }
+        let remaining = self
+            .state
+            .track
+            .as_ref()
+            .map(|track| {
+                track
+                    .duration_ms
+                    .saturating_sub(self.projected_position_ms())
+            })
+            .unwrap_or(0);
+        if remaining > LOOKAHEAD_LEAD_MS + 1_000 {
+            // A seek moved the position back; wait again.
+            self.schedule_lookahead();
+            return Ok(());
+        }
+        // Spotify plays its own queue first, in order. Never queue OxyTune's
+        // track behind other entries: it would be reached late and, after an
+        // override, linger as one more stale entry at every boundary.
+        let first_queued = self
+            .spotify_upcoming
+            .iter()
+            .find(|entry| entry.is_user_queued())
+            .map(|entry| entry.item.uri.clone());
+        if let Some(first) = first_queued {
+            let stale_index = self.stale_queued.iter().position(|stale| *stale == first);
+            // Only when it is still ahead in OxyTune's own order: a track that
+            // was already played this cycle is overridden at the boundary
+            // instead of being heard twice.
+            let still_upcoming = self
+                .queue
+                .upcoming_entries()
+                .any(|entry| entry.track.uri == first);
+            match stale_index {
+                Some(index) if still_upcoming && self.queue.make_upcoming_next(&first) => {
+                    // An earlier OxyTune lookahead is next in Spotify's queue:
+                    // let it be the next playlist track, so it is consumed
+                    // gaplessly instead of being overridden at the boundary.
+                    self.stale_queued.remove(index);
+                    self.expected_next_uri = Some(first);
+                    self.publish();
+                }
+                _ => {
+                    // Tracks queued from another Spotify app play first;
+                    // OxyTune's playlist resumes once they are done.
+                    self.lookahead_skipped_for = Some(current_uri);
+                }
+            }
+            return Ok(());
+        }
+        let next = self.queue.peek_next(&mut self.rng).cloned();
+        match next {
+            Some(next) => {
+                self.backend
+                    .add_to_queue(&next.track.uri)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                self.expected_next_uri = Some(next.track.uri);
+            }
+            None => self.lookahead_skipped_for = Some(current_uri),
+        }
+        self.publish();
         Ok(())
     }
 
     async fn handle_event(&mut self, event: SoloistEvent) -> Result<(), String> {
         match event {
-            SoloistEvent::AuthState { logged_in, .. } => {
+            SoloistEvent::AuthState {
+                logged_in,
+                is_active,
+                ..
+            } => {
                 if !logged_in {
                     return Err(
                         "Spotify Soloist is no longer signed in. Pair or sign in again, then press Retry."
                             .to_owned(),
                     );
                 }
+                self.set_active(is_active, true).await;
+            }
+            SoloistEvent::DeviceChanged { is_active } => {
+                if let Some(is_active) = is_active {
+                    self.set_active(is_active, true).await;
+                }
             }
             SoloistEvent::PlaybackState {
                 status,
                 uri,
+                item,
                 position,
                 volume,
                 is_active,
+                options,
             } => {
-                if pending_start_matches(self.awaiting_start.as_deref(), uri.as_deref()) {
-                    // A new URI normally confirms via track_changed, but Soloist
-                    // does not emit track_changed when play_uri targets the item
-                    // that is already loaded (a restored paused track, or a
-                    // replay of the current track). Treat a matching snapshot as
-                    // confirmation so the prepared track cannot stay buffering
-                    // forever and is never auto-paused by the startup guard below.
-                    let expected = self.awaiting_start.clone().unwrap_or_default();
-                    let resume_position = self.confirm_pending_start(expected).await?;
-                    tracing::debug!(
-                        uri = uri.as_deref().unwrap_or(""),
-                        "Start confirmed from playback_state"
-                    );
-                    self.soloist_status = status.clone();
-                    self.state.is_active = is_active;
-                    if let Some(volume) = volume {
-                        self.state.volume = volume;
-                    }
-                    if resume_position == 0 {
-                        self.set_position(position);
-                    }
-                    self.apply_soloist_status();
-                    self.finish_pending_sleep_pause(&status).await;
-                    self.publish();
-                    return Ok(());
-                }
-                // At startup Soloist may restore its previous paused/playing
-                // track from Spotify's stored session. Until the user starts
-                // OxyTune's prepared queue, use that snapshot only for volume
-                // and active-device state; never leak its position into the
-                // freshly prepared track.
-                if !self.has_started_playback {
-                    self.state.is_active = is_active;
-                    if let Some(volume) = volume {
-                        self.state.volume = volume;
-                    }
-                    if status == "playing" {
-                        let _ = self.backend.pause().await;
-                    }
-                    self.publish();
+                self.handle_playback_state(status, uri, item, position, volume, is_active, options)
+                    .await?;
+            }
+            SoloistEvent::PlaybackChanged { status } => {
+                if !self.state.is_active {
+                    // Soloist mirrors playback on another device: observe only.
+                    self.request_state_once().await;
                     return Ok(());
                 }
                 self.soloist_status = status.clone();
-                self.soloist_uri = uri;
-                self.state.is_active = is_active;
-                if let Some(volume) = volume {
-                    self.state.volume = volume;
+                if status == "idle" && self.advance_after_idle().await? {
+                    return Ok(());
                 }
-                if self.is_soloist_on_current() {
-                    self.set_position(position);
-                    self.apply_soloist_status();
-                    self.finish_pending_sleep_pause(&status).await;
-                    if self.has_started_playback
-                        && status != "idle"
-                        && self.state.status == "paused"
-                        && self.awaiting_start.is_none()
-                    {
-                        // A restored or background pause leaves the engine ready to resume.
-                    }
-                } else {
-                    // Ignore a restored track's pause/seek state, but prevent
-                    // stray Spotify playback from running behind the interface.
-                    if status == "playing" && self.awaiting_start.is_none() {
-                        let _ = self.backend.pause().await;
-                        self.soloist_status.clear();
-                    }
-                    self.publish();
-                }
-            }
-            SoloistEvent::PlaybackChanged { status } => {
-                let status_for_sleep = status.clone();
-                self.soloist_status = status;
                 self.apply_soloist_status();
-                self.finish_pending_sleep_pause(&status_for_sleep).await;
+                self.finish_pending_sleep_pause(&status).await;
             }
-            SoloistEvent::TrackChanged { uri } => {
-                if let Some(uri) = uri {
-                    self.handle_track_changed(uri).await?;
+            SoloistEvent::TrackChanged { uri, item } => {
+                let Some(uri) = uri else {
+                    return Ok(());
+                };
+                if !self.state.is_active {
+                    if self.awaiting_start.as_deref() == Some(uri.as_str()) {
+                        // OxyTune's own start; the active flag may lag behind.
+                        self.confirm_pending_start(uri).await?;
+                    }
+                    self.request_state_once().await;
+                    return Ok(());
                 }
+                self.handle_track_changed(uri, item).await?;
+            }
+            SoloistEvent::QueueChanged { upcoming } => {
+                self.on_queue_changed(upcoming);
             }
             SoloistEvent::PositionSync(position) => {
-                if self.is_soloist_on_current() && self.awaiting_start.is_none() {
+                if self.state.is_active
+                    && self.is_soloist_on_current()
+                    && self.awaiting_start.is_none()
+                {
+                    if self.near_track_end() && position.position_ms < NEAR_END_MS {
+                        // Soloist sends no track_changed when the next queued
+                        // entry is the same URI: the position simply restarts.
+                        if self.handle_same_uri_restart().await? {
+                            return Ok(());
+                        }
+                    }
                     self.set_position(position);
                     if position.speed > 0.5 && self.soloist_status == "playing" {
                         self.state.status = "playing".to_owned();
                     }
                     self.publish();
+                    if position.speed <= 0.5 {
+                        // A paused position report: keep the resume point exact.
+                        self.maybe_save_state(true);
+                    }
                 }
             }
             SoloistEvent::VolumeChanged { volume } => {
                 if let Some(volume) = volume {
-                    self.state.volume = volume;
-                    self.publish();
-                }
-            }
-            SoloistEvent::DeviceChanged { is_active } => {
-                if let Some(is_active) = is_active {
-                    self.state.is_active = is_active;
-                    self.publish();
+                    if self.state.is_active && self.accept_reported_volume(volume) {
+                        self.publish();
+                    }
                 }
             }
             SoloistEvent::CommandResult { .. } | SoloistEvent::Other { .. } => {}
@@ -1369,6 +1839,328 @@ impl ConnectedEngine {
             }
         }
         Ok(())
+    }
+
+    /// Tracks whether Soloist is the active Spotify Connect device.
+    async fn set_active(&mut self, active: bool, refresh: bool) {
+        if self.state.is_active == active {
+            return;
+        }
+        if active {
+            self.state.is_active = true;
+            self.options_explicit = false;
+            if refresh {
+                // A device switch from a phone brings its own track: look at
+                // what Spotify plays here before reacting.
+                self.request_state_once().await;
+            }
+            let _ = self.backend.request_queue().await;
+        } else {
+            self.state.is_active = false;
+            self.on_deactivated();
+        }
+        self.publish();
+    }
+
+    /// Another device took over: OxyTune only observes from now on and keeps
+    /// its playlist position so Play resumes here.
+    fn on_deactivated(&mut self) {
+        if self.awaiting_start.is_some() && self.start_is_fresh() {
+            // Part of OxyTune's own activation handshake.
+            return;
+        }
+        tracing::info!("Another device took over Spotify playback; OxyTune is now paused");
+        let position = if self.remote {
+            0
+        } else {
+            self.projected_position_ms()
+        };
+        if self.remote {
+            self.remote = false;
+            if let Some(current) = self.queue.current() {
+                self.state.track = Some(NowPlaying::from(&current.track));
+            }
+        }
+        self.state.status = "paused".to_owned();
+        self.state.speed = 0.0;
+        self.state.position_ms = position;
+        self.state.position_timestamp_ms = now_unix_ms();
+        self.prepared_resume_position = position;
+        self.awaiting_start = None;
+        self.start_requested_at = None;
+        self.resume_after_start = None;
+        self.soloist_uri = None;
+        self.soloist_status.clear();
+        if let Some(lookahead) = self.expected_next_uri.take() {
+            self.stale_queued.push(lookahead);
+        }
+        self.lookahead_deadline = None;
+        self.lookahead_skipped_for = None;
+        self.sleep_pause_pending = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_playback_state(
+        &mut self,
+        status: String,
+        uri: Option<String>,
+        item: Option<SoloistItem>,
+        position: PlaybackPosition,
+        volume: Option<u8>,
+        is_active: bool,
+        options: PlaybackOptions,
+    ) -> Result<(), String> {
+        self.state_request_pending = false;
+        self.set_active(is_active, false).await;
+        if pending_start_matches(self.awaiting_start.as_deref(), uri.as_deref()) {
+            // A new URI normally confirms via track_changed, but Soloist does
+            // not emit track_changed when play_uri targets the item that is
+            // already loaded (a restored paused track, or a replay of the
+            // current track). Treat a matching snapshot as confirmation.
+            let expected = self.awaiting_start.clone().unwrap_or_default();
+            let resume_position = self.confirm_pending_start(expected).await?;
+            tracing::debug!(
+                uri = uri.as_deref().unwrap_or(""),
+                "Start confirmed from playback_state"
+            );
+            self.soloist_status = status.clone();
+            if let Some(volume) = volume {
+                self.accept_reported_volume(volume);
+            }
+            if resume_position == 0 {
+                self.set_position(position);
+            }
+            self.apply_soloist_status();
+            self.finish_pending_sleep_pause(&status).await;
+            self.publish();
+            return Ok(());
+        }
+        if !is_active || self.awaiting_start.is_some() {
+            // Another device plays, or OxyTune waits for its own start.
+            self.publish();
+            return Ok(());
+        }
+        self.options_explicit = options.is_explicit();
+        if let Some(volume) = volume {
+            self.accept_reported_volume(volume);
+        }
+        let Some(uri) = uri else {
+            self.publish();
+            return Ok(());
+        };
+        let playing = matches!(status.as_str(), "playing" | "buffering");
+        if !self.has_started_playback && playing && self.connected_at.elapsed() < STARTUP_GUARD {
+            // A restored session resumed by itself right after launch.
+            let _ = self.backend.pause().await;
+            self.publish();
+            return Ok(());
+        }
+        if self.displayed_uri() == Some(uri.as_str()) {
+            if self.remote {
+                // track_changed can carry only part of the metadata; the
+                // full snapshot completes artists, album and duration.
+                if let Some(item) = item
+                    .as_ref()
+                    .filter(|item| !item.title.is_empty() && !item.artists.is_empty())
+                {
+                    let complete = NowPlaying::from(item);
+                    if self.state.track.as_ref() != Some(&complete) {
+                        self.state.track = Some(complete);
+                    }
+                }
+                self.request_metadata_lookup();
+            }
+            self.soloist_uri = Some(uri);
+            self.soloist_status = status.clone();
+            if playing {
+                self.has_started_playback = true;
+            }
+            self.set_position(position);
+            if status == "idle" && self.advance_after_idle().await? {
+                return Ok(());
+            }
+            self.apply_soloist_status();
+            self.finish_pending_sleep_pause(&status).await;
+            if playing {
+                self.ensure_explicit_options().await?;
+            }
+            self.publish();
+            return Ok(());
+        }
+        if playing {
+            // Another Spotify app chose what plays on this device (for example
+            // a phone switching its playback to OxyTune).
+            self.soloist_status = status;
+            self.follow_external(uri, item, Some(position), false)
+                .await?;
+            return Ok(());
+        }
+        // Paused or idle on another item: keep OxyTune's prepared track.
+        self.soloist_uri = Some(uri);
+        self.soloist_status = status;
+        self.publish();
+        Ok(())
+    }
+
+    /// Shows and follows a track that another Spotify app started here.
+    async fn follow_external(
+        &mut self,
+        uri: String,
+        item: Option<SoloistItem>,
+        position: Option<PlaybackPosition>,
+        natural: bool,
+    ) -> Result<(), String> {
+        let complete = |item: &SoloistItem| {
+            !item.title.is_empty() && !item.artists.is_empty() && item.duration_ms > 0
+        };
+        // track_changed can carry partial metadata. Spotify's queue report
+        // and the playlist hold the complete item for queued/playlist tracks.
+        let track = item
+            .as_ref()
+            .filter(|item| complete(item))
+            .or_else(|| {
+                self.spotify_upcoming
+                    .iter()
+                    .chain(&self.earlier_upcoming)
+                    .map(|entry| &entry.item)
+                    .find(|queued| queued.uri == uri && complete(queued))
+            })
+            .map(NowPlaying::from)
+            .or_else(|| {
+                self.queue
+                    .playlist_tracks()
+                    .iter()
+                    .find(|track| track.uri == uri)
+                    .map(NowPlaying::from)
+            });
+        let track = match track {
+            Some(track) => track,
+            None => {
+                // Ask Soloist for a full snapshot with the complete metadata;
+                // it updates the displayed track when it arrives.
+                self.state_request_pending = false;
+                self.request_state_once().await;
+                item.as_ref().map(NowPlaying::from).unwrap_or_else(|| {
+                    NowPlaying::from(&SoloistItem {
+                        uri: uri.clone(),
+                        ..SoloistItem::default()
+                    })
+                })
+            }
+        };
+        tracing::info!(
+            uri = %uri,
+            from_queue = natural,
+            "Following a track chosen in another Spotify app"
+        );
+        self.remote = true;
+        self.has_started_playback = true;
+        self.awaiting_start = None;
+        self.start_requested_at = None;
+        self.resume_after_start = None;
+        self.lookahead_skipped_for = None;
+        self.soloist_uri = Some(uri);
+        self.state.track = Some(track);
+        self.state.error = None;
+        self.request_metadata_lookup();
+        match position {
+            Some(position) => self.set_position(position),
+            None => {
+                self.state.position_ms = 0;
+                self.state.position_timestamp_ms = now_unix_ms();
+            }
+        }
+        let playing = self.soloist_status == "playing";
+        self.state.status = if playing { "playing" } else { "buffering" }.to_owned();
+        self.state.speed = if playing { 1.0 } else { 0.0 };
+        self.publish();
+        if natural {
+            self.on_track_boundary().await?;
+        }
+        Ok(())
+    }
+
+    fn displayed_metadata_complete(&self) -> bool {
+        self.state
+            .track
+            .as_ref()
+            .is_some_and(|track| !track.artists.is_empty() && track.duration_ms > 0)
+    }
+
+    /// Looks up a followed track's missing artists/duration once, in the
+    /// background (Personal `get-track`; nothing is persisted).
+    fn request_metadata_lookup(&mut self) {
+        if !self.remote || self.displayed_metadata_complete() {
+            return;
+        }
+        let Some(uri) = self.displayed_uri().map(str::to_owned) else {
+            return;
+        };
+        if self.metadata_requested_for.as_deref() == Some(uri.as_str()) {
+            return;
+        }
+        let Some(id) = uri.strip_prefix("spotify:track:").map(str::to_owned) else {
+            return;
+        };
+        self.metadata_requested_for = Some(uri.clone());
+        let authenticator = self.authenticator.clone();
+        let sender = self.metadata_tx.clone();
+        tokio::spawn(async move {
+            let result = load_track(&authenticator, &id)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = sender.send((uri, result));
+        });
+    }
+
+    fn apply_looked_up_metadata(&mut self, uri: &str, result: Result<PlaylistTrack, String>) {
+        match result {
+            Ok(track) => {
+                if self.remote && self.displayed_uri() == Some(uri) {
+                    let mut looked_up = NowPlaying::from(&track);
+                    if looked_up.cover_url.is_none() {
+                        looked_up.cover_url = self
+                            .state
+                            .track
+                            .as_ref()
+                            .and_then(|current| current.cover_url.clone());
+                    }
+                    self.state.track = Some(looked_up);
+                    self.publish();
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not look up the details of the followed track");
+            }
+        }
+    }
+
+    /// Continues OxyTune's playlist with its next track.
+    async fn advance_playlist(&mut self) -> Result<(), String> {
+        match self.queue.next(&mut self.rng) {
+            Some(entry) => {
+                self.start_entry(entry).await?;
+                self.on_track_boundary().await
+            }
+            None => {
+                self.pause_if_playing_here().await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Soloist went idle: when the current track was ending and nothing was
+    /// queued after it, continue the playlist.
+    async fn advance_after_idle(&mut self) -> Result<bool, String> {
+        if self.awaiting_start.is_some()
+            || !self.has_started_playback
+            || !self.is_soloist_on_current()
+            || !self.near_track_end()
+        {
+            return Ok(false);
+        }
+        self.advance_playlist().await?;
+        Ok(true)
     }
 
     fn set_position(&mut self, position: PlaybackPosition) {
@@ -1396,6 +2188,11 @@ impl ConnectedEngine {
         };
         let changed =
             self.state.status != mapped || (self.state.speed > 0.5) != (mapped == "playing");
+        if changed {
+            // Freeze the extrapolated position before the speed changes, so a
+            // pause keeps (and saves) where playback actually stopped.
+            self.state.position_ms = self.projected_position_ms();
+        }
         self.state.status = mapped.to_owned();
         self.state.speed = if mapped == "playing" { 1.0 } else { 0.0 };
         if changed {
@@ -1404,7 +2201,11 @@ impl ConnectedEngine {
         self.publish();
     }
 
-    async fn handle_track_changed(&mut self, uri: String) -> Result<(), String> {
+    async fn handle_track_changed(
+        &mut self,
+        uri: String,
+        item: Option<SoloistItem>,
+    ) -> Result<(), String> {
         if let Some(expected) = self.awaiting_start.clone() {
             if uri != expected {
                 // A stale event from restored or previous playback. Wait for
@@ -1416,55 +2217,145 @@ impl ConnectedEngine {
         }
 
         if self.expected_next_uri.as_deref() == Some(uri.as_str()) {
-            match self.queue.next(&mut self.rng) {
+            // OxyTune's lookahead was reached; it has left Spotify's queue.
+            self.expected_next_uri = None;
+            return match self.queue.next(&mut self.rng) {
                 Some(entry) if entry.track.uri == uri => {
-                    self.expected_next_uri = None;
+                    self.remote = false;
                     self.soloist_uri = Some(uri);
                     self.has_started_playback = true;
-                    self.expected_next_uri = None;
+                    self.lookahead_skipped_for = None;
                     self.state.track = Some(NowPlaying::from(&entry.track));
                     self.state.position_ms = 0;
                     self.state.position_timestamp_ms = now_unix_ms();
                     self.state.speed = 0.0;
                     self.state.status = "buffering".to_owned();
                     self.publish();
-                    self.prepare_next_after_start().await?;
-                    return self.on_track_boundary().await;
+                    self.check_sync(false).await;
+                    self.ensure_explicit_options().await?;
+                    self.on_track_boundary().await
                 }
                 Some(entry) => {
-                    // The protected lookahead should have matched. If the
-                    // queue was corrected unexpectedly, explicitly override.
+                    // The upcoming order changed after the lookahead was
+                    // queued (Up next edit, shuffle toggle): switch at once.
                     self.start_entry(entry).await?;
-                    return self.on_track_boundary().await;
+                    self.on_track_boundary().await
                 }
                 None => {
-                    self.expected_next_uri = None;
-                    let _ = self.backend.pause().await;
-                    return Ok(());
+                    self.pause_if_playing_here().await;
+                    Ok(())
                 }
-            }
+            };
         }
 
         // A confirmation accepted from playback_state can be followed by the
         // matching track_changed event. That duplicate describes the item that
         // is already current and must not advance OxyTune's queue a second time.
-        if self.soloist_uri.as_deref() == Some(uri.as_str()) {
+        // The same URI coming next out of Spotify's queue at the end of the
+        // track is a new playback, though (for example a stale lookahead of
+        // the track that was playing).
+        if self.soloist_uri.as_deref() == Some(uri.as_str())
+            && !self.near_track_end()
+            && !self.queue_front_is(&uri)
+        {
             return Ok(());
         }
 
-        // Unexpected track (autoplay or a stale restored item).
-        if !self.has_started_playback {
-            let _ = self.backend.pause().await;
-            return Ok(());
+        if let Some(index) = self.stale_queued.iter().position(|stale| *stale == uri) {
+            // An earlier OxyTune lookahead, left behind by a manual jump,
+            // reached playback: continue with the queue's actual next track.
+            self.stale_queued.remove(index);
+            return self.advance_playlist().await;
         }
-        self.expected_next_uri = None;
-        if let Some(entry) = self.queue.next(&mut self.rng) {
-            self.start_entry(entry).await?;
+
+        match classify_external_change(
+            &uri,
+            &self.spotify_upcoming,
+            self.recent_earlier_upcoming(),
+            self.near_track_end(),
+        ) {
+            ExternalChange::ResumePlaylist => self.advance_playlist().await,
+            ExternalChange::Follow { natural } => {
+                if self.soloist_status.is_empty() || self.soloist_status == "idle" {
+                    self.soloist_status = "buffering".to_owned();
+                }
+                self.follow_external(uri, item, None, natural).await
+            }
+        }
+    }
+
+    /// The current URI restarted from Spotify's queue at the end of the track.
+    /// Returns whether the event was fully handled.
+    async fn handle_same_uri_restart(&mut self) -> Result<bool, String> {
+        let Some(uri) = self.displayed_uri().map(str::to_owned) else {
+            return Ok(false);
+        };
+        if let Some(index) = self.stale_queued.iter().position(|stale| *stale == uri) {
+            // A stale OxyTune lookahead of this same track: continue the
+            // playlist instead of hearing it twice.
+            self.stale_queued.remove(index);
+            self.advance_playlist().await?;
+            return Ok(true);
+        }
+        if self.queue_front_is(&uri) {
+            // Queued again from another Spotify app: a new playback.
+            tracing::info!(uri = %uri, "Following a repeat queued in another Spotify app");
+            self.remote = true;
             self.on_track_boundary().await?;
-        } else {
-            let _ = self.backend.pause().await;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// The queue reported just before the latest one, while it may still
+    /// describe the state before a track change.
+    fn recent_earlier_upcoming(&self) -> Option<&[QueueEntry]> {
+        self.upcoming_changed_at
+            .filter(|changed| changed.elapsed() < QUEUE_REORDER_WINDOW)
+            .map(|_| self.earlier_upcoming.as_slice())
+    }
+
+    /// Whether `uri` was the next entry of Spotify's own queue.
+    fn queue_front_is(&self, uri: &str) -> bool {
+        let front_is = |entries: &[QueueEntry]| {
+            entries
+                .first()
+                .is_some_and(|entry| entry.is_user_queued() && entry.item.uri == uri)
+        };
+        front_is(&self.spotify_upcoming) || self.recent_earlier_upcoming().is_some_and(front_is)
+    }
+
+    fn on_queue_changed(&mut self, upcoming: Vec<QueueEntry>) {
+        let user_queued: Vec<String> = upcoming
+            .iter()
+            .filter(|entry| entry.is_user_queued())
+            .map(|entry| entry.item.uri.clone())
+            .collect();
+        // Reports sent while Soloist is inactive or switching device can be
+        // empty, so adopt the first report that lists queued entries. Stale
+        // entries are never dropped because a report misses them; they are
+        // removed when they are played (or adopted as OxyTune's next track).
+        if self.adopt_initial_queue && !user_queued.is_empty() {
+            self.adopt_initial_queue = false;
+            let playlist: HashSet<&str> = self
+                .queue
+                .playlist_tracks()
+                .iter()
+                .map(|track| track.uri.as_str())
+                .collect();
+            let adopted = adopt_stale(&user_queued, &self.stale_queued, &playlist);
+            tracing::info!(
+                queued = user_queued.len(),
+                adopted = adopted.len(),
+                "Recognized earlier OxyTune entries in Spotify's queue"
+            );
+            self.stale_queued = adopted;
+        }
+        self.earlier_upcoming = std::mem::replace(&mut self.spotify_upcoming, upcoming);
+        self.upcoming_changed_at = Some(Instant::now());
+        // Spotify's queue changed: decide again whether OxyTune's next track
+        // can be queued (for example after the other app's queue was played).
+        self.lookahead_skipped_for = None;
+        self.publish();
     }
 
     async fn check_sync(&mut self, protect_first: bool) {
@@ -1504,5 +2395,204 @@ impl ConnectedEngine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        adopt_stale, classify_external_change, foreign_queue, pending_start_matches, EngineHandle,
+        EngineInit, ExternalChange, NowPlaying,
+    };
+    use crate::{
+        auth::{AuthConfig, Authenticator},
+        soloist::{QueueEntry, SoloistConfig, SoloistItem},
+    };
+    use std::collections::HashSet;
+
+    fn entry(uri: &str, source: &str) -> QueueEntry {
+        QueueEntry {
+            source: source.to_owned(),
+            item: SoloistItem {
+                uri: uri.to_owned(),
+                ..SoloistItem::default()
+            },
+        }
+    }
+
+    fn uris(entries: &[&QueueEntry]) -> Vec<String> {
+        entries.iter().map(|entry| entry.item.uri.clone()).collect()
+    }
+
+    #[test]
+    fn playback_state_confirms_start_only_for_the_requested_uri() {
+        assert!(pending_start_matches(
+            Some("spotify:track:abc"),
+            Some("spotify:track:abc")
+        ));
+        assert!(!pending_start_matches(
+            Some("spotify:track:abc"),
+            Some("spotify:track:def")
+        ));
+        assert!(!pending_start_matches(Some("spotify:track:abc"), None));
+        assert!(!pending_start_matches(None, Some("spotify:track:abc")));
+        assert!(!pending_start_matches(None, None));
+    }
+
+    #[test]
+    fn tracks_queued_from_a_phone_are_followed_and_context_hands_back() {
+        let upcoming = vec![
+            entry("spotify:track:phone", "queue"),
+            entry("spotify:track:ctx", "context"),
+        ];
+        assert_eq!(
+            classify_external_change("spotify:track:phone", &upcoming, None, true),
+            ExternalChange::Follow { natural: true }
+        );
+        let context_front = vec![entry("spotify:track:ctx", "context")];
+        assert_eq!(
+            classify_external_change("spotify:track:ctx", &context_front, None, true),
+            ExternalChange::ResumePlaylist
+        );
+        let autoplay_front = vec![entry("spotify:track:auto", "autoplay")];
+        assert_eq!(
+            classify_external_change("spotify:track:auto", &autoplay_front, None, false),
+            ExternalChange::ResumePlaylist
+        );
+    }
+
+    #[test]
+    fn a_track_picked_in_another_app_is_followed() {
+        let upcoming = vec![entry("spotify:track:ctx", "context")];
+        assert_eq!(
+            classify_external_change("spotify:track:picked", &upcoming, None, false),
+            ExternalChange::Follow { natural: false }
+        );
+        // Even near the end, a known queue shows that this was a deliberate pick.
+        assert_eq!(
+            classify_external_change("spotify:track:picked", &upcoming, None, true),
+            ExternalChange::Follow { natural: false }
+        );
+        // With no queue information, a change at the very end is Spotify
+        // continuing on its own.
+        assert_eq!(
+            classify_external_change("spotify:track:auto", &[], None, true),
+            ExternalChange::ResumePlaylist
+        );
+        assert_eq!(
+            classify_external_change("spotify:track:picked", &[], None, false),
+            ExternalChange::Follow { natural: false }
+        );
+    }
+
+    #[test]
+    fn a_queue_report_that_arrives_first_is_matched_against_the_earlier_queue() {
+        let after = vec![entry("spotify:track:after", "context")];
+        let before = vec![
+            entry("spotify:track:phone", "queue"),
+            entry("spotify:track:after", "context"),
+        ];
+        assert_eq!(
+            classify_external_change("spotify:track:phone", &after, Some(&before), false),
+            ExternalChange::Follow { natural: true }
+        );
+    }
+
+    #[test]
+    fn the_foreign_queue_excludes_oxytune_lookaheads() {
+        let upcoming = vec![
+            entry("spotify:track:stale", "queue"),
+            entry("spotify:track:look", "queue"),
+            entry("spotify:track:phone", "queue"),
+            entry("spotify:track:stale", "queue"),
+            entry("spotify:track:ctx", "context"),
+        ];
+        let stale = vec!["spotify:track:stale".to_owned()];
+        let foreign = foreign_queue(&upcoming, &stale, Some("spotify:track:look"));
+        assert_eq!(
+            uris(&foreign),
+            vec![
+                "spotify:track:phone".to_owned(),
+                "spotify:track:stale".to_owned()
+            ]
+        );
+        assert!(foreign_queue(&[entry("spotify:track:ctx", "context")], &[], None).is_empty());
+    }
+
+    #[test]
+    fn queued_playlist_tracks_and_carried_lookaheads_are_adopted_at_startup() {
+        let queued = vec![
+            "spotify:track:in-playlist".to_owned(),
+            "spotify:track:carried".to_owned(),
+            "spotify:track:phone".to_owned(),
+        ];
+        let playlist: HashSet<&str> = ["spotify:track:in-playlist"].into_iter().collect();
+        let adopted = adopt_stale(&queued, &["spotify:track:carried".to_owned()], &playlist);
+        assert_eq!(
+            adopted,
+            vec![
+                "spotify:track:in-playlist".to_owned(),
+                "spotify:track:carried".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn soloist_items_become_displayable_tracks() {
+        let track = NowPlaying::from(&SoloistItem {
+            uri: "spotify:track:abc123".to_owned(),
+            title: String::new(),
+            artists: vec!["Artist".to_owned()],
+            album: "Album".to_owned(),
+            cover_url: Some("https://i.scdn.co/image/x".to_owned()),
+            duration_ms: 1000,
+        });
+        assert_eq!(track.id, "abc123");
+        assert_eq!(track.title, "Spotify track");
+        assert_eq!(track.artists, vec!["Artist".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn empty_playlist_enters_setup_without_starting_soloist() {
+        let dir = std::env::temp_dir().join(format!("oxytune-engine-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let auth = Authenticator::new(AuthConfig::new(
+            "preview-client",
+            "http://127.0.0.1:8888/callback",
+            dir.join("token.json"),
+        ))
+        .unwrap();
+        let init = EngineInit {
+            authenticator: auth,
+            soloist: SoloistConfig::new(
+                dir.join("soloist.exe"),
+                dir.join("soloist-data"),
+                dir.join("soloist-cache"),
+            ),
+            playlist: String::new(),
+            poll_interval: std::time::Duration::from_secs(90),
+            resume_on_launch: true,
+            remember_volume: true,
+            state_path: dir.join("playback-state.json"),
+            shuffle_enabled: true,
+        };
+        let handle = EngineHandle::spawn(init);
+        let mut entered_setup = false;
+        for _ in 0..100 {
+            if handle.snapshot().status == "setup" {
+                entered_setup = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(entered_setup, "engine should enter the setup state");
+        assert!(handle.snapshot().track.is_none());
+        assert!(handle.play_pause().await.is_err());
+        handle
+            .update_preferences(false, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        handle.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -347,7 +347,12 @@
               <strong id="queue-now-title">Nothing playing</strong>
               <small id="queue-now-artist"></small>
             </div>
-            <div class="queue-heading"><span>Upcoming</span><span id="queue-count" class="queue-count"></span></div>
+            <section id="spotify-queue-section" class="spotify-queue" aria-labelledby="spotify-queue-heading" hidden>
+              <div class="queue-heading"><span id="spotify-queue-heading">From Spotify</span><span id="spotify-queue-count" class="queue-count"></span></div>
+              <ul id="spotify-queue-list" class="queue-list" aria-label="Tracks queued from another Spotify app"></ul>
+              <p class="field-hint spotify-queue-hint">Queued from another Spotify app. These play first, then your playlist continues.</p>
+            </section>
+            <div class="queue-heading"><span id="queue-heading-label">Upcoming</span><span id="queue-count" class="queue-count"></span></div>
             <p id="queue-status" class="side-status" role="status" aria-live="polite"></p>
             <p id="queue-error" class="side-error" role="alert" hidden></p>
             <ul id="queue-list" class="queue-list" aria-label="Upcoming tracks"></ul>

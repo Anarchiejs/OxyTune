@@ -40,15 +40,18 @@ pub fn update(app: &AppHandle, state: &PlayerState) {
     let Some(track) = &state.track else {
         return;
     };
+    // Metadata of a track started from another Spotify app can arrive after
+    // its URI, so the title and duration are part of the change check.
+    let track_key = format!("{}|{}|{}", track.uri, track.title, track.duration_ms);
     let track_changed = {
         let mut previous = media_state
             .last_track_uri
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if previous.as_deref() == Some(track.uri.as_str()) {
+        if previous.as_deref() == Some(track_key.as_str()) {
             false
         } else {
-            *previous = Some(track.uri.clone());
+            *previous = Some(track_key);
             true
         }
     };

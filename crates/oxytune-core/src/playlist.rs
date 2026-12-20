@@ -426,6 +426,154 @@ async fn load_snapshot_with_token(
     }
 }
 
+/// Fetches one track's display metadata with the Personal `get-track`
+/// operation (`GET /tracks/{id}`, no extra OAuth scope).
+///
+/// Used only on demand, for a track another Spotify app started on the
+/// OxyTune device when Soloist does not report its artists or duration. The
+/// result is kept in memory for display only.
+pub async fn load_track(
+    authenticator: &Authenticator,
+    track_id: &str,
+) -> Result<PlaylistTrack, PlaylistError> {
+    if track_id.is_empty() || !track_id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err(PlaylistError::Api(format!(
+            "`{track_id}` is not a valid Spotify track ID"
+        )));
+    }
+    let access_token = authenticator.access_token().await?;
+    match load_track_with_token(authenticator, track_id, &access_token).await {
+        Err(PlaylistError::Unauthorized) => {
+            let refreshed = authenticator.refresh_after_unauthorized().await?;
+            load_track_with_token(authenticator, track_id, &refreshed).await
+        }
+        result => result,
+    }
+}
+
+#[derive(Deserialize)]
+struct TrackResponse {
+    id: String,
+    uri: String,
+    name: String,
+    #[serde(default)]
+    artists: Vec<NamedObject>,
+    album: Option<TrackAlbum>,
+    #[serde(default)]
+    duration_ms: u64,
+    is_playable: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct NamedObject {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct TrackAlbum {
+    name: String,
+    #[serde(default)]
+    images: Vec<TrackImage>,
+}
+
+#[derive(Deserialize)]
+struct TrackImage {
+    url: String,
+    width: Option<u32>,
+}
+
+fn track_from_response(track: TrackResponse) -> PlaylistTrack {
+    let (album, cover_url) = match track.album {
+        Some(album) => {
+            let cover = album
+                .images
+                .iter()
+                .max_by_key(|image| image.width.unwrap_or(0))
+                .map(|image| image.url.clone());
+            (album.name, cover)
+        }
+        None => (String::new(), None),
+    };
+    PlaylistTrack {
+        id: track.id,
+        uri: track.uri,
+        title: track.name,
+        artists: track
+            .artists
+            .into_iter()
+            .map(|artist| artist.name)
+            .collect(),
+        album,
+        cover_url,
+        duration_ms: track.duration_ms,
+        is_playable: track.is_playable,
+    }
+}
+
+async fn load_track_with_token(
+    authenticator: &Authenticator,
+    track_id: &str,
+    access_token: &AccessToken,
+) -> Result<PlaylistTrack, PlaylistError> {
+    let client = authenticator.http_client();
+    let url = format!("{}tracks/{track_id}", authenticator.api_base_url());
+    let mut rate_limit_retries = 0_u32;
+    loop {
+        let response = client
+            .get(&url)
+            .bearer_auth(access_token.expose())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|error| PlaylistError::Api(format!("HTTP transport error: {error}")))?;
+        let status = response.status();
+        let retry_after = from_headers(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        let parsed_error = parse_api_error(&body);
+        match status.as_u16() {
+            200 => {
+                let parsed: TrackResponse = serde_json::from_str(&body).map_err(|error| {
+                    PlaylistError::Api(format!("invalid track response: {error}"))
+                })?;
+                return Ok(track_from_response(parsed));
+            }
+            401 => return Err(PlaylistError::Unauthorized),
+            403 => return Err(PlaylistError::AccessDenied),
+            404 => {
+                return Err(PlaylistError::Api(
+                    "Spotify could not find this track (HTTP 404 Not Found)".to_owned(),
+                ))
+            }
+            429 if is_quota_exceeded(&parsed_error) => {
+                return Err(PlaylistError::QuotaExceeded(retry_after));
+            }
+            429 => {
+                if rate_limit_retries < MAX_RATE_LIMIT_RETRIES {
+                    rate_limit_retries += 1;
+                    tokio::time::sleep(retry_after.delay()).await;
+                    continue;
+                }
+                return Err(PlaylistError::RateLimited(retry_after));
+            }
+            _ => {
+                let detail = parsed_error
+                    .message
+                    .filter(|message| !message.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        status
+                            .canonical_reason()
+                            .unwrap_or("request failed")
+                            .to_owned()
+                    });
+                return Err(PlaylistError::Api(format!(
+                    "HTTP {} {detail}",
+                    status.as_u16()
+                )));
+            }
+        }
+    }
+}
+
 async fn load_with_token(
     authenticator: &Authenticator,
     playlist_id: &str,
@@ -795,6 +943,26 @@ mod tests {
         ] {
             assert!(parse_playlist_id(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn get_track_responses_become_display_tracks() {
+        let parsed: TrackResponse = serde_json::from_str(
+            r#"{"id":"abc","uri":"spotify:track:abc","name":"Song","duration_ms":1234,
+                "artists":[{"name":"One"},{"name":"Two"}],
+                "album":{"name":"Album","images":[{"url":"https://i.scdn.co/image/s","width":64},
+                {"url":"https://i.scdn.co/image/l","width":640}]}}"#,
+        )
+        .unwrap();
+        let track = track_from_response(parsed);
+        assert_eq!(track.title, "Song");
+        assert_eq!(track.artists, vec!["One".to_owned(), "Two".to_owned()]);
+        assert_eq!(track.album, "Album");
+        assert_eq!(
+            track.cover_url.as_deref(),
+            Some("https://i.scdn.co/image/l")
+        );
+        assert_eq!(track.duration_ms, 1234);
     }
 
     #[tokio::test]

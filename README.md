@@ -60,6 +60,7 @@ The rest of this document covers features, manual setup, and implementation deta
 - **Playlist search:** filters the current playlist in memory by title, artist, or album. Results can be played now or queued next.
 - **Sleep timer:** pauses after a wall-clock duration or a number of track boundaries. The timer keeps running while the window is closed.
 - **Playlist picker:** lists the signed-in account's playlists on demand, with search, lazy cover thumbnails, and the reported item count.
+- **Spotify on your phone:** pick a track on your phone with the **OxyTune** device selected and OxyTune plays and shows it, labeled *from your Spotify app*. Tracks you add to the queue on your phone play next and appear under **From Spotify** in Up next; once they are done, OxyTune continues your playlist. Moving playback to another device simply pauses OxyTune; press Play to take it back.
 - **Desktop integrations:** tray controls, optional window on launch, global shortcuts, Windows media controls, track notifications, launch at login, resume, remembered volume, and a cover-derived color palette.
 - **Caches:** Web API tokens, desktop settings, a small playback session, diagnostic logs, and cover-art files. Playlist metadata stays in memory.
 
@@ -222,7 +223,7 @@ A typical `settings.json` looks like this:
 
 If no Soloist path is configured, OxyTune checks `%LOCALAPPDATA%\OxyTune\soloist\soloist.exe`, then `soloist.exe` on `PATH`. The Web API token cache is the shared CLI `token.json`. If the connection fields (Client ID or redirect URI) are missing, the app exits without showing a window. If the connection is configured but the playlist is still empty, the engine enters a setup state and the window shows the first-run flow. The desktop app does not open a browser for login; run `oxytune login` to authorize the Web API. If engine startup fails, the window shows the error with **Retry** and **Settings** buttons.
 
-The in-app Settings panel edits the playlist, Client ID, redirect URI, Soloist path, sync interval, resume, remembered volume, notifications, open-window behavior, launch at login, and global shortcuts. Validation errors appear inline. Playlist, connection, sync, resume, and volume changes reconfigure the engine and reload the playlist paused at 0:00. Shortcut, notification, and autostart toggles apply without interrupting playback.
+The in-app Settings panel edits the playlist, Client ID, redirect URI, Soloist path, sync interval, resume, remembered volume, notifications, open-window behavior, launch at login, and global shortcuts. Validation errors appear inline. Playlist, connection, and Soloist path changes reload the engine without restarting a compatible Soloist: a new playlist starts playing right away if music was playing (otherwise it waits paused), and the same playlist resumes the current track. Sync interval and remembered volume apply live; resume on launch takes effect at the next launch. Shortcut, notification, and autostart toggles apply without interrupting playback.
 
 ### Window, tray, and playback behavior
 
@@ -411,13 +412,14 @@ A console window should not appear. If it does, make sure you launched the curre
 - Media keys use Windows System Media Transport Controls and are separate from the global-shortcut toggle.
 - If no notification appears, check **Track notifications**, Windows notification permissions, and Focus Assist or Do Not Disturb.
 - If launch at login fails, check that the executable path still exists and that policy allows writing `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-- Unexpected startup track or position: delete `%APPDATA%\OxyTune\playback-state.json` while the app is stopped. Playlist and connection changes reload the engine paused at 0:00.
+- Unexpected startup track or position: delete `%APPDATA%\OxyTune\playback-state.json` while the app is stopped.
 
 ## Limitations
 
 - **Soloist is external and expires:** update it from Spotify's official download page; do not redistribute the binary in this repository.
-- **Playlist selection:** you can switch playlists in Settings. Changing the playlist reloads the engine and starts it paused at 0:00. Playlist metadata is kept only in memory.
-- **Immediate-queue behavior:** Soloist can hold only one appended lookahead and cannot remove it selectively. After manual queue edits, the engine overrides a mismatched old lookahead at the next track boundary; the old item stays at its moved position. A short transitional start of the old lookahead can occur.
+- **Playlist selection:** you can switch playlists in Settings. Changing the playlist reloads it without restarting Soloist and keeps playing if music was playing. Playlist metadata is kept only in memory.
+- **Immediate-queue behavior:** OxyTune queues its next track in Spotify's shared queue only about 15 seconds before the current track ends, and never behind tracks queued from another app. Soloist cannot remove a queued entry: if you skip during those last seconds, the leftover entry is recognized later and either played as the next playlist track or replaced at the boundary (a very short transitional start can occur).
+- **Tracks from other Spotify apps:** when Soloist does not report a followed track's artists or duration, OxyTune looks them up once with the Web API `get-track` operation and keeps them only in memory.
 - **Resume scope:** only the current track URI, approximate position, playing flag, remembered volume, and shuffle preference persist. Upcoming order, manual queue changes, shuffle history, search state, and sleep timers are in memory only.
 - **Platform scope:** the desktop app is validated on Windows 11. The standalone Windows installer is built with Inno Setup by `scripts\build-installer.ps1`; Tauri bundling (`bundle.active` is false) is not used.
 - **Sleep timer:** a duration uses wall-clock time; a track timer counts completions and manual Next only. Timers are cleared by restart, Retry, or engine reload.
