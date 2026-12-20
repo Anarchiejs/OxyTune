@@ -1,3 +1,33 @@
 fn main() {
-    tauri_build::build()
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "get_state",
+            "play_pause",
+            "next",
+            "previous",
+            "set_volume",
+            "seek",
+            "retry_playback",
+            "get_cover",
+            "get_settings",
+            "complete_onboarding",
+            "save_settings",
+            "list_user_playlists",
+            "set_shuffle",
+            "get_up_next",
+            "get_playlist_tracks",
+            "move_upcoming",
+            "play_upcoming",
+            "make_upcoming_next",
+            "play_playlist_track",
+            "set_sleep_timer_duration",
+            "set_sleep_timer_tracks",
+            "clear_sleep_timer",
+            "minimize_window",
+            "start_window_drag",
+            "close_window",
+            "set_taskbar_progress",
+        ]),
+    ))
+    .expect("failed to run tauri-build");
 }

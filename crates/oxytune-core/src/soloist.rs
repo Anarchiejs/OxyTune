@@ -977,6 +977,7 @@ mod process_job {
 
     fn job() -> Option<HANDLE> {
         let raw = JOB.get_or_init(|| unsafe {
+            // SAFETY: creates a process-lifetime kill-on-close job object.
             let job = CreateJobObjectW(None, None).ok()?;
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1001,6 +1002,8 @@ mod process_job {
             tracing::warn!("Could not create the Soloist process job");
             return;
         };
+        // SAFETY: `process` is the live Soloist child handle; `job` is the
+        // process-lifetime kill-on-close job created above.
         if let Err(error) = unsafe { AssignProcessToJobObject(job, HANDLE(process as *mut _)) } {
             tracing::warn!(%error, "Could not tie Spotify Soloist to OxyTune's lifetime");
         }

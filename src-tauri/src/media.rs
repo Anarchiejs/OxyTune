@@ -5,7 +5,11 @@
 //! top-level window for the lifetime of the process. The controls keep working
 //! when the webview window is destroyed.
 
-use std::{ffi::c_void, sync::Mutex, time::Duration};
+use std::{
+    ffi::c_void,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 use oxytune_core::engine::{EngineHandle, PlayerState};
 use souvlaki::{
@@ -19,8 +23,11 @@ struct MediaState {
     last_track_uri: Mutex<Option<String>>,
 }
 
+static MEDIA_APP: OnceLock<AppHandle> = OnceLock::new();
+
 /// Installs OS media controls. Failure is logged, never fatal to playback.
 pub fn init(app: &AppHandle) {
+    let _ = MEDIA_APP.set(app.clone());
     let mut controls = None;
     match create_controls(app) {
         Ok(created) => controls = Some(created),
@@ -69,7 +76,10 @@ pub fn update(app: &AppHandle, state: &PlayerState) {
             title: Some(track.title.as_str()),
             artist: (!artists.is_empty()).then_some(artists.as_str()),
             album: (!track.album.is_empty()).then_some(track.album.as_str()),
-            cover_url: track.cover_url.as_deref(),
+            cover_url: track
+                .cover_url
+                .as_deref()
+                .filter(|url| crate::covers::allowed_cover_url_str(url)),
             duration: Some(Duration::from_millis(track.duration_ms)),
         };
         if let Err(error) = controls.set_metadata(metadata) {
@@ -133,6 +143,8 @@ fn create_hidden_hwnd() -> Result<*mut c_void, String> {
     };
 
     unsafe {
+        // SAFETY: creates the process-lifetime hidden SMTC window on the
+        // calling thread; the class and title strings are static UTF-16.
         let module = GetModuleHandleW(None).map_err(|error| error.to_string())?;
         let instance = windows::Win32::Foundation::HINSTANCE(module.0);
         let class_name = w!("OxyTuneMediaControlsWindow");
@@ -175,7 +187,22 @@ unsafe extern "system" fn media_window_proc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, message, wparam, lparam)
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
+    const WM_DPICHANGED: u32 = 0x02E0;
+    const WM_THEMECHANGED: u32 = 0x031A;
+    if matches!(
+        message,
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_THEMECHANGED
+    ) {
+        if let Some(app) = MEDIA_APP.get() {
+            crate::tray::refresh_theme(app);
+        }
+    }
+    // SAFETY: default processing for the process-lifetime hidden window.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, message, wparam, lparam)
+    }
 }
 
 fn handle_event(app: &AppHandle, event: MediaControlEvent) {
@@ -245,7 +272,7 @@ async fn seek_relative(
     amount: Duration,
 ) -> Result<(), String> {
     let state = engine.snapshot();
-    let current = state.position_ms as i128;
+    let current = projected_position_ms(&state) as i128;
     let delta = amount.as_millis() as i128;
     let target = match direction {
         SeekDirection::Forward => current + delta,
@@ -254,4 +281,23 @@ async fn seek_relative(
     let duration = state.track.map(|track| track.duration_ms).unwrap_or(0) as i128;
     let target = target.clamp(0, duration.max(0)) as u64;
     engine.seek(target).await
+}
+
+fn projected_position_ms(state: &PlayerState) -> u64 {
+    let Some(track) = &state.track else {
+        return state.position_ms;
+    };
+    let mut position = state.position_ms as f64;
+    if state.speed > 0.0 && state.position_timestamp_ms > 0 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(state.position_timestamp_ms);
+        let elapsed = now.saturating_sub(state.position_timestamp_ms) as f64;
+        position += elapsed * state.speed;
+    }
+    if track.duration_ms > 0 {
+        position = position.min(track.duration_ms as f64);
+    }
+    position.max(0.0).round() as u64
 }

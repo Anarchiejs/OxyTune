@@ -14,6 +14,8 @@ use serde::Deserialize;
 pub(crate) const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 /// Delay used when a rate-limit response has no usable `Retry-After` header.
 pub(crate) const DEFAULT_RETRY_AFTER_SECS: u64 = 1;
+/// Upper bound for an automatic `Retry-After` wait.
+pub(crate) const MAX_RETRY_AFTER_SECS: u64 = 120;
 
 /// A parsed `Retry-After` value, in seconds.
 ///
@@ -30,7 +32,11 @@ impl RetryAfter {
 
     /// The delay before the next automatic retry.
     pub(crate) fn delay(self) -> Duration {
-        Duration::from_secs(self.0.unwrap_or(DEFAULT_RETRY_AFTER_SECS))
+        Duration::from_secs(
+            self.0
+                .unwrap_or(DEFAULT_RETRY_AFTER_SECS)
+                .min(MAX_RETRY_AFTER_SECS),
+        )
     }
 }
 
@@ -123,6 +129,10 @@ mod tests {
         );
         assert_eq!(RetryAfter(Some(0)).delay(), Duration::ZERO);
         assert_eq!(RetryAfter(Some(7)).delay(), Duration::from_secs(7));
+        assert_eq!(
+            RetryAfter(Some(10_000)).delay(),
+            Duration::from_secs(MAX_RETRY_AFTER_SECS)
+        );
     }
 
     #[test]

@@ -37,8 +37,53 @@ function ConvertTo-PlainText([Security.SecureString]$SecureValue) {
     }
 }
 
+$SoloistSha256 = "3573ca3c398f706994cf0883d5a1af846553f1831f26c54c5162b06949e9c9ce"
+
+function Assert-SoloistArchive([string]$Archive) {
+    $actual = (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $SoloistSha256) {
+        throw "The Soloist archive did not match the pinned SHA-256."
+    }
+}
+
+function Expand-SoloistArchive([string]$Archive, [string]$Destination) {
+    Assert-SoloistArchive $Archive
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        $destinationFull = [System.IO.Path]::GetFullPath($Destination)
+        foreach ($entry in $zip.Entries) {
+            $target = [System.IO.Path]::GetFullPath((Join-Path $Destination $entry.FullName))
+            if (-not $target.StartsWith($destinationFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "The Soloist archive contained an unsafe path."
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    Expand-Archive -LiteralPath $Archive -DestinationPath $Destination -Force -ErrorAction Stop
+}
+
 function Ensure-Soloist([string]$PreferredPath) {
     if (Test-Path -LiteralPath $PreferredPath) { return $PreferredPath }
+
+    $bundledArchive = Join-Path (Split-Path -Parent $PreferredPath) "soloist.zip"
+    if (Test-Path -LiteralPath $bundledArchive) {
+        Write-Step "Verifying Spotify Soloist"
+        $expanded = Join-Path $env:TEMP ("oxytune-soloist-" + [guid]::NewGuid().ToString("N"))
+        try {
+            Expand-SoloistArchive $bundledArchive $expanded
+            $binary = Get-ChildItem -LiteralPath $expanded -Recurse -Filter "soloist.exe" | Select-Object -First 1
+            if ($null -eq $binary) { throw "The Soloist archive did not contain soloist.exe." }
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $PreferredPath) -ErrorAction Stop | Out-Null
+            Copy-Item -LiteralPath $binary.FullName -Destination $PreferredPath -Force -ErrorAction Stop
+            return $PreferredPath
+        } finally {
+            Remove-Item -LiteralPath $expanded -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $bundledArchive -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     $fallback = Join-Path $env:LOCALAPPDATA "OxyTune\soloist\soloist.exe"
     if (Test-Path -LiteralPath $fallback) { return $fallback }
@@ -50,7 +95,7 @@ function Ensure-Soloist([string]$PreferredPath) {
     New-Item -ItemType Directory -Force -Path $workspace | Out-Null
     try {
         Invoke-WebRequest -Uri "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip" -OutFile $archive -UseBasicParsing -ErrorAction Stop
-        Expand-Archive -LiteralPath $archive -DestinationPath $expanded -Force -ErrorAction Stop
+        Expand-SoloistArchive $archive $expanded
         $binary = Get-ChildItem -LiteralPath $expanded -Recurse -Filter "soloist.exe" | Select-Object -First 1
         if ($null -eq $binary) { throw "The downloaded Soloist archive did not contain soloist.exe." }
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fallback) -ErrorAction Stop | Out-Null

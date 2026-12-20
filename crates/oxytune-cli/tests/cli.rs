@@ -3,7 +3,7 @@
 use std::process::Command;
 
 fn binary() -> &'static str {
-    env!("CARGO_BIN_EXE_oxytune")
+    env!("CARGO_BIN_EXE_oxytune-cli")
 }
 
 #[test]
@@ -14,7 +14,7 @@ fn help_lists_the_cli_commands() {
         .expect("run oxytune --help");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for command in ["login", "playlists", "tracks", "play"] {
+    for command in ["login", "playlists", "tracks", "play", "pair"] {
         assert!(
             stdout.contains(command),
             "missing {command} in help:\n{stdout}"

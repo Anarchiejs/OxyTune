@@ -2,33 +2,54 @@
   <title id="ot-title">OxyTune</title>
   <defs>
     <linearGradient id="ot-tile-gradient" x1="70" y1="25" x2="440" y2="500" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#143B34"/>
-      <stop offset=".48" stop-color="#0A211E"/>
-      <stop offset="1" stop-color="#050F0E"/>
+      <stop offset="0" stop-color="#16443B"/>
+      <stop offset=".5" stop-color="#0A231F"/>
+      <stop offset="1" stop-color="#04100E"/>
     </linearGradient>
-    <radialGradient id="ot-tile-glow" cx=".25" cy=".08" r=".88">
-      <stop offset="0" stop-color="#76F2CF" stop-opacity=".25"/>
-      <stop offset=".58" stop-color="#76F2CF" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="ot-tile-halo" cx=".5" cy="50%" r=".5">
-      <stop offset="0" stop-color="#4CE8CA" stop-opacity=".28"/>
-      <stop offset="1" stop-color="#4CE8CA" stop-opacity="0"/>
+    <linearGradient id="ot-tile-sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".13"/>
+      <stop offset=".42" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="ot-tile-halo" cx=".5" cy=".52" r=".5">
+      <stop offset=".55" stop-color="#5CF0CF" stop-opacity=".34"/>
+      <stop offset="1" stop-color="#5CF0CF" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="ot-mark-gradient" x1="7" y1="3" x2="57" y2="62" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#FFF0BD"/>
       <stop offset=".44" stop-color="#8BF4D3"/>
       <stop offset="1" stop-color="#3AB8F4"/>
     </linearGradient>
-  </defs>
-  <rect x="22" y="22" width="468" height="468" rx="124" fill="url(#ot-tile-gradient)"/>
-  <rect x="22" y="22" width="468" height="468" rx="124" fill="url(#ot-tile-glow)"/>
-  <rect x="24" y="24" width="464" height="464" rx="122" fill="none" stroke="#C4FFEC" stroke-opacity=".14" stroke-width="3"/>
-  <circle cx="256" cy="263" r="208" fill="url(#ot-tile-halo)"/>
-  <g transform="translate(36.8 36.8) scale(6.85)">
+    <radialGradient id="ot-mark-highlight" cx=".34" cy=".22" r=".62">
+      <stop offset="0" stop-color="#fff" stop-opacity=".55"/>
+      <stop offset=".55" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ot-mark-shade" cx=".62" cy="1" r=".7">
+      <stop offset="0" stop-color="#05302E" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#05302E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ot-wave-engrave" x1="0" y1="28" x2="0" y2="41" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#03100D"/>
+      <stop offset="1" stop-color="#0F3A33"/>
+    </linearGradient>
+    <filter id="ot-mark-shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3.2" flood-color="#000" flood-opacity=".5"/>
+    </filter>
     <mask id="ot-mark-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
       <circle cx="32" cy="32" r="26" fill="#fff"/>
-      <path d="M16.5 36.8 C22.2 28.2 28.4 28.1 33.7 34.8 C38.1 40.2 43.8 39.6 48.2 33.2" fill="none" stroke="#000" stroke-width="6.2" stroke-linecap="round"/>
     </mask>
-    <rect width="64" height="64" fill="url(#ot-mark-gradient)" mask="url(#ot-mark-mask)"/>
+  </defs>
+  <rect x="22" y="22" width="468" height="468" rx="124" fill="url(#ot-tile-gradient)"/>
+  <rect x="22" y="22" width="468" height="468" rx="124" fill="url(#ot-tile-sheen)"/>
+  <rect x="24" y="24" width="464" height="464" rx="122" fill="none" stroke="#C4FFEC" stroke-opacity=".16" stroke-width="3"/>
+  <circle cx="256" cy="262" r="236" fill="url(#ot-tile-halo)"/>
+  <g transform="translate(21.76 21.76) scale(7.32)">
+    <circle cx="32" cy="32" r="26" fill="url(#ot-mark-gradient)" filter="url(#ot-mark-shadow)"/>
+    <g mask="url(#ot-mark-mask)">
+      <circle cx="32" cy="32" r="26" fill="url(#ot-mark-highlight)"/>
+      <circle cx="32" cy="32" r="26" fill="url(#ot-mark-shade)"/>
+      <path d="M16.5 36.8 C22.2 28.2 28.4 28.1 33.7 34.8 C38.1 40.2 43.8 39.6 48.2 33.2" fill="none" stroke="#fff" stroke-opacity=".45" stroke-width="7.4" stroke-linecap="round" transform="translate(0 .75)"/>
+      <path d="M16.5 36.8 C22.2 28.2 28.4 28.1 33.7 34.8 C38.1 40.2 43.8 39.6 48.2 33.2" fill="none" stroke="url(#ot-wave-engrave)" stroke-width="7.4" stroke-linecap="round"/>
+    </g>
+    <circle cx="32" cy="32" r="25.6" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width=".5"/>
   </g>
 </svg>

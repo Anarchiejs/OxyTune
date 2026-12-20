@@ -62,7 +62,7 @@ Source: "finish-setup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 ; Soloist is downloaded from Spotify's official server during installation and is not embedded in this installer.
-Source: "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip"; DestName: "soloist.zip"; DestDir: "{app}\soloist"; ExternalSize: 11000000; Flags: external download extractarchive recursesubdirs ignoreversion
+Source: "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip"; DestName: "soloist.zip"; DestDir: "{app}\soloist"; ExternalSize: 11000000; Flags: external download ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

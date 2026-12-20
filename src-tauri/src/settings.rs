@@ -8,7 +8,9 @@ use std::{
 };
 
 use oxytune_core::{
-    auth::{default_config_dir, AuthConfig, Authenticator, DEFAULT_REDIRECT_URI},
+    auth::{
+        default_config_dir, validate_redirect_uri, AuthConfig, Authenticator, DEFAULT_REDIRECT_URI,
+    },
     engine::EngineInit,
     soloist::SoloistConfig,
     sync::DEFAULT_SYNC_INTERVAL,
@@ -49,7 +51,13 @@ pub struct AppSettings {
     pub open_window_on_launch: bool,
     /// The first-run welcome tour has been completed or skipped.
     pub onboarding_completed: bool,
+    /// Window backdrop: `solid` (default), `mica`, or `acrylic`. Only the
+    /// visible window uses it; the windowless background process is unaffected.
+    pub window_material: String,
 }
+
+/// Accepted values for [`AppSettings::window_material`].
+pub const WINDOW_MATERIALS: [&str; 3] = ["solid", "mica", "acrylic"];
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -67,6 +75,7 @@ impl Default for AppSettings {
             launch_at_login: false,
             open_window_on_launch: false,
             onboarding_completed: false,
+            window_material: "solid".to_owned(),
         }
     }
 }
@@ -85,6 +94,12 @@ impl AppSettings {
             self.soloist_bin = default_soloist_binary().to_string_lossy().into_owned();
         }
         self.poll_interval_secs = self.poll_interval_secs.clamp(1, 3600);
+        let material = self.window_material.trim().to_ascii_lowercase();
+        self.window_material = if WINDOW_MATERIALS.contains(&material.as_str()) {
+            material
+        } else {
+            "solid".to_owned()
+        };
         self
     }
 
@@ -96,6 +111,7 @@ impl AppSettings {
         if self.redirect_uri.trim().is_empty() {
             return Err("An OAuth redirect URI is required.".to_owned());
         }
+        validate_redirect_uri(&self.redirect_uri).map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -105,6 +121,7 @@ impl AppSettings {
         if self.playlist.trim().is_empty() {
             return Err("A playlist ID, URI, or URL is required.".to_owned());
         }
+        validate_soloist_bin(&self.soloist_bin)?;
         Ok(())
     }
 }
@@ -125,7 +142,8 @@ impl SettingsState {
         let mut settings = if path.is_file() {
             let text = fs::read_to_string(&path)
                 .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-            serde_json::from_str::<AppSettings>(&text)
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            serde_json::from_str::<AppSettings>(text)
                 .map_err(|error| format!("Invalid {}: {error}", path.display()))?
         } else {
             AppSettings::default()
@@ -214,7 +232,7 @@ impl SettingsState {
             return Ok(());
         }
         next.shuffle_enabled = enabled;
-        self.save(next).map(|_| ())
+        self.persist(next.normalized()).map(|_| ())
     }
 
     /// Builds an Authenticator for on-demand Web API reads (playlist picker)
@@ -313,12 +331,38 @@ fn default_soloist_binary() -> PathBuf {
                 return candidate;
             }
         }
-        PathBuf::from("soloist.exe")
+        local_soloist_fallback()
     }
     #[cfg(not(windows))]
     {
         PathBuf::from("soloist")
     }
+}
+
+fn local_soloist_fallback() -> PathBuf {
+    env::var("LOCALAPPDATA")
+        .ok()
+        .map(|local| PathBuf::from(local).join("OxyTune/soloist/soloist.exe"))
+        .unwrap_or_else(|| PathBuf::from("soloist.exe"))
+}
+
+fn validate_soloist_bin(path: &str) -> Result<(), String> {
+    let path = PathBuf::from(path.trim());
+    if !path.is_absolute() {
+        return Err("The Soloist executable path must be an absolute path.".to_owned());
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name != "soloist.exe" && name != "soloist" {
+        return Err("The Soloist executable must be named soloist.exe or soloist.".to_owned());
+    }
+    if !path.is_file() {
+        return Err("The Soloist executable was not found at that path.".to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -340,7 +384,25 @@ mod tests {
         assert!(!settings.launch_at_login);
         assert!(!settings.open_window_on_launch);
         assert!(!settings.onboarding_completed);
+        assert_eq!(settings.window_material, "solid");
         assert_eq!(settings.poll_interval_secs, 90);
+    }
+
+    #[test]
+    fn unknown_window_materials_fall_back_to_solid() {
+        for (input, expected) in [
+            ("mica", "mica"),
+            (" Acrylic ", "acrylic"),
+            ("glass", "solid"),
+            ("", "solid"),
+        ] {
+            let settings = AppSettings {
+                window_material: input.to_owned(),
+                ..AppSettings::default()
+            }
+            .normalized();
+            assert_eq!(settings.window_material, expected, "input {input:?}");
+        }
     }
 
     #[test]
@@ -352,6 +414,35 @@ mod tests {
         };
         assert!(settings.validate_connection().is_ok());
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn connection_validation_rejects_localhost_redirects() {
+        let settings = AppSettings {
+            client_id: "client".to_owned(),
+            redirect_uri: "http://localhost:8888/callback".to_owned(),
+            playlist: String::new(),
+            ..AppSettings::default()
+        };
+        assert!(settings.validate_connection().is_err());
+    }
+
+    #[test]
+    fn window_material_round_trips_through_json() {
+        let settings = AppSettings {
+            window_material: "mica".to_owned(),
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("\"windowMaterial\":\"mica\""));
+        let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.window_material, "mica");
+        let unknown = AppSettings {
+            window_material: "glass".to_owned(),
+            ..AppSettings::default()
+        }
+        .normalized();
+        assert_eq!(unknown.window_material, "solid");
     }
 
     #[test]

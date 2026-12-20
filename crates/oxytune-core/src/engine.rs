@@ -1,6 +1,6 @@
 //! Controllable background playback engine used by the desktop application.
 //!
-//! Unlike the automatic one-way runtime used by the CLI prototype, this engine
+//! Unlike the automatic one-way runtime used by the CLI, this engine
 //! keeps the latest player state for `get_state`, accepts control commands
 //! from the UI/tray, follows Soloist events continuously, and merges playlist
 //! changes into the remaining queue without disturbing the current track.
@@ -57,6 +57,8 @@ const NEAR_END_MS: u64 = 5_000;
 /// A `queue_changed` received this shortly before a track change may already
 /// describe the queue after that change.
 const QUEUE_REORDER_WINDOW: Duration = Duration::from_millis(1500);
+/// Soloist may accept an unplayable URI and then emit no `track_changed`.
+const START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Track metadata sent to the front end and used for cover-art lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -733,6 +735,7 @@ enum RunWake {
     SleepTimer,
     Lookahead,
     Save,
+    StartTimeout,
     Metadata(String, Result<PlaylistTrack, String>),
 }
 
@@ -768,6 +771,7 @@ struct ConnectedEngine {
     remote: bool,
     awaiting_start: Option<String>,
     start_requested_at: Option<Instant>,
+    unavailable_skips: usize,
     soloist_uri: Option<String>,
     soloist_status: String,
     state_request_pending: bool,
@@ -939,6 +943,7 @@ impl ConnectedEngine {
             remote: false,
             awaiting_start: None,
             start_requested_at: None,
+            unavailable_skips: 0,
             soloist_uri: None,
             soloist_status: String::new(),
             state_request_pending: true,
@@ -991,6 +996,9 @@ impl ConnectedEngine {
             let sleep_deadline = self.sleep_deadline;
             let lookahead_deadline = self.lookahead_deadline;
             let save_deadline = self.save_deadline;
+            let start_deadline = self
+                .start_requested_at
+                .map(|requested| requested + START_TIMEOUT);
             let wake = {
                 let backend = &mut self.backend;
                 let metadata_rx = &mut self.metadata_rx;
@@ -1001,6 +1009,7 @@ impl ConnectedEngine {
                     _ = sleep_until(sleep_deadline.unwrap_or_else(Instant::now)), if sleep_deadline.is_some() => RunWake::SleepTimer,
                     _ = sleep_until(lookahead_deadline.unwrap_or_else(Instant::now)), if lookahead_deadline.is_some() => RunWake::Lookahead,
                     _ = sleep_until(save_deadline.unwrap_or_else(Instant::now)), if save_deadline.is_some() => RunWake::Save,
+                    _ = sleep_until(start_deadline.unwrap_or_else(Instant::now)), if start_deadline.is_some() => RunWake::StartTimeout,
                     Some((uri, result)) = metadata_rx.recv() => RunWake::Metadata(uri, result),
                 }
             };
@@ -1132,6 +1141,13 @@ impl ConnectedEngine {
                 RunWake::Save => {
                     self.save_deadline = None;
                     self.maybe_save_state(true);
+                }
+                RunWake::StartTimeout => {
+                    if self.awaiting_start.is_some() {
+                        if let Err(error) = self.skip_unavailable_start("start timed out").await {
+                            return SessionExit::Fatal(error);
+                        }
+                    }
                 }
                 RunWake::Metadata(uri, result) => self.apply_looked_up_metadata(&uri, result),
             }
@@ -1294,7 +1310,13 @@ impl ConnectedEngine {
                 .map_err(|error| error.to_string());
         }
         if self.awaiting_start.is_some() {
-            return Ok(());
+            // A pending start can stall if Soloist accepted an unplayable URI.
+            // Play retries the current track instead of ignoring the command.
+            let Some(current) = self.queue.current().cloned() else {
+                return Err("There is no track in the queue.".to_owned());
+            };
+            let start_at = self.resume_after_start.unwrap_or(self.state.position_ms);
+            return self.start_entry_at(current, start_at).await;
         }
 
         if self.state.is_active && self.soloist_status == "paused" && self.is_soloist_on_current() {
@@ -1565,6 +1587,7 @@ impl ConnectedEngine {
     async fn confirm_pending_start(&mut self, uri: String) -> Result<u64, String> {
         self.awaiting_start = None;
         self.start_requested_at = None;
+        self.unavailable_skips = 0;
         self.has_started_playback = true;
         self.soloist_uri = Some(uri);
         let resume_position = self.resume_after_start.take().unwrap_or(0);
@@ -1836,6 +1859,9 @@ impl ConnectedEngine {
             SoloistEvent::CommandResult { .. } | SoloistEvent::Other { .. } => {}
             SoloistEvent::Error { message } => {
                 tracing::warn!(error = %message, "Spotify Soloist reported an error");
+                if self.awaiting_start.is_some() {
+                    self.skip_unavailable_start(&message).await?;
+                }
             }
         }
         Ok(())
@@ -1855,6 +1881,11 @@ impl ConnectedEngine {
                 self.request_state_once().await;
             }
             let _ = self.backend.request_queue().await;
+        } else if self.awaiting_start.is_some() && self.start_is_fresh() {
+            // Device-inactive during OxyTune's own activation handshake is
+            // not a takeover. Keep is_active so observe-only mode does not
+            // start from that blip.
+            return;
         } else {
             self.state.is_active = false;
             self.on_deactivated();
@@ -1865,10 +1896,6 @@ impl ConnectedEngine {
     /// Another device took over: OxyTune only observes from now on and keeps
     /// its playlist position so Play resumes here.
     fn on_deactivated(&mut self) {
-        if self.awaiting_start.is_some() && self.start_is_fresh() {
-            // Part of OxyTune's own activation handshake.
-            return;
-        }
         tracing::info!("Another device took over Spotify playback; OxyTune is now paused");
         let position = if self.remote {
             0
@@ -2070,9 +2097,13 @@ impl ConnectedEngine {
                 self.state.position_timestamp_ms = now_unix_ms();
             }
         }
-        let playing = self.soloist_status == "playing";
-        self.state.status = if playing { "playing" } else { "buffering" }.to_owned();
-        self.state.speed = if playing { 1.0 } else { 0.0 };
+        let mapped = match self.soloist_status.as_str() {
+            "playing" => "playing",
+            "paused" | "idle" => "paused",
+            _ => "buffering",
+        };
+        self.state.status = mapped.to_owned();
+        self.state.speed = if mapped == "playing" { 1.0 } else { 0.0 };
         self.publish();
         if natural {
             self.on_track_boundary().await?;
@@ -2133,6 +2164,39 @@ impl ConnectedEngine {
                 tracing::warn!(%error, "Could not look up the details of the followed track");
             }
         }
+    }
+
+    /// Marks the pending start as unavailable, restarts Soloist, and continues
+    /// with the next playlist track. Matches the CLI 10-second start timeout.
+    async fn skip_unavailable_start(&mut self, reason: &str) -> Result<(), String> {
+        let uri = self.awaiting_start.take().unwrap_or_default();
+        self.start_requested_at = None;
+        self.resume_after_start = None;
+        tracing::warn!(
+            uri = %uri,
+            reason,
+            "Spotify Soloist did not start this track; treating it as unavailable"
+        );
+        if let Err(error) = self.backend.restart().await {
+            return Err(format!(
+                "Spotify Soloist could not restart after an unavailable track: {error}"
+            ));
+        }
+        self.soloist_uri = None;
+        self.soloist_status.clear();
+        self.unavailable_skips = self.unavailable_skips.saturating_add(1);
+        let limit = self.queue.playlist_tracks().len().max(1);
+        if self.unavailable_skips >= limit {
+            self.state.status = "paused".to_owned();
+            self.state.speed = 0.0;
+            self.state.error = Some(
+                "None of the remaining tracks could be started. Press Retry or choose another playlist."
+                    .to_owned(),
+            );
+            self.publish();
+            return Ok(());
+        }
+        self.advance_playlist().await
     }
 
     /// Continues OxyTune's playlist with its next track.

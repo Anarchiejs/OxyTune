@@ -16,6 +16,22 @@
   const coverA = $("cover-a");
   const coverB = $("cover-b");
   const placeholder = $("art-placeholder");
+  const artShell = $("art-shell");
+  const artTilt = $("art-tilt");
+  const artFrame = $("art-frame");
+  const artOsd = $("art-osd");
+  const artOsdIcon = $("art-osd-icon");
+  const artOsdText = $("art-osd-text");
+  const backdropA = $("backdrop-a");
+  const backdropB = $("backdrop-b");
+  const progressRange = $("progress-range");
+  const progressTip = $("progress-tip");
+  const volumeRange = $("volume-range");
+  const muteButton = $("mute");
+  const sleepCount = $("sleep-count");
+  const queueNowCover = $("queue-now-cover");
+  const toastIcon = $("toast-icon");
+  const toastText = $("toast-text");
   const titleEl = $("title");
   const artistEl = $("artist");
   const albumEl = $("album");
@@ -139,7 +155,6 @@
   let currentThemeSignature = "";
   let currentView = "player";
   let currentViewTones = null;
-  let settingsShuffleEnabled = true;
   let settingsOnboardingCompleted = false;
   let userPlaylists = [];
   let playlistsLoading = false;
@@ -162,6 +177,28 @@
   let onboardingRequest = 0;
   let onboardingSelecting = false;
   let onboardingPickerHideTimer = 0;
+  let activeBackdrop = backdropA;
+  let activeCoverDataUrl = "";
+  let coverAnimations = [];
+  let transitionDirection = "fade";
+  let pendingDirection = null;
+  let pendingDirectionAt = 0;
+  const uriHistory = [];
+  let lastPlaybackStatus = "";
+  let immersive = false;
+  let idleTimer = 0;
+  let immersiveHintTimer = 0;
+  let osdTimer = 0;
+  let keyboardSeekTarget = null;
+  let keyboardSeekTimer = 0;
+  let volumeKeyTimer = 0;
+  let sleepTotal = { endsAt: 0, totalMs: 0 };
+  let pendingSleepTotalMs = 0;
+  let pendingSleepTotalAt = 0;
+  let windowMaterial = "solid";
+  let taskbarSent = "";
+  let tiltFrame = 0;
+  let tiltPoint = null;
 
   const TOUR_STEPS = [
     {
@@ -189,6 +226,20 @@
   const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
   const motionAllowed = () => !REDUCED_MOTION.matches;
 
+  // Easing curves are defined once in CSS and reused by the Web Animations API.
+  const rootStyle = getComputedStyle(document.documentElement);
+  const SPRING = rootStyle.getPropertyValue("--ease-spring").trim() || "cubic-bezier(0.22, 1.2, 0.36, 1)";
+  const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)";
+
+  // The top-bar button each panel grows out of during a view transition.
+  const PANEL_ORIGINS = new Map([
+    [settingsPanel, settingsOpen],
+    [queuePanel, queueOpen],
+    [searchPanel, searchOpen],
+    [sleepPanel, sleepOpen],
+    [playlistPicker, browsePlaylists],
+  ]);
+
   const DEFAULT_ACCENT_SEED = [73, 211, 170];
   const DEFAULT_SECONDARY_SEED = [85, 174, 230];
 
@@ -204,7 +255,69 @@
   }
 
   function setFill(input, percent) {
-    input.style.setProperty("--fill", `${clamp(percent, 0, 100).toFixed(2)}%`);
+    const range = input.closest(".range") || input;
+    range.style.setProperty("--f", (clamp(percent, 0, 100) / 100).toFixed(4));
+  }
+
+  function restartClass(element, className) {
+    element.classList.remove(className);
+    void element.offsetWidth;
+    element.classList.add(className);
+  }
+
+  function setUseIcon(svg, name) {
+    const use = svg.querySelector("use");
+    if (use && use.getAttribute("href") !== `#i-${name}`) use.setAttribute("href", `#i-${name}`);
+  }
+
+  // Marquee text --------------------------------------------------------------
+
+  function setMarqueeText(element, text) {
+    const inner = element.querySelector(".marquee-inner");
+    if (inner) inner.textContent = text;
+    else element.textContent = text;
+  }
+
+  // Text that does not fit scrolls gently instead of being cut off. The
+  // measurement runs only when the text or the window size changes.
+  function updateMarquee(element) {
+    const inner = element.querySelector(".marquee-inner");
+    if (!inner || !element.isConnected) return;
+    element.classList.remove("is-overflowing");
+    element.style.removeProperty("--marquee-shift");
+    if (!motionAllowed() || element.getClientRects().length === 0) return;
+    const multiLine = element === titleEl;
+    const overflowing = multiLine
+      ? element.scrollHeight > element.clientHeight + 1
+      : element.scrollWidth > element.clientWidth + 1;
+    if (!overflowing) return;
+    element.classList.add("is-overflowing");
+    const distance = Math.max(0, inner.offsetWidth - element.clientWidth);
+    if (distance < 2) {
+      element.classList.remove("is-overflowing");
+      return;
+    }
+    element.style.setProperty("--marquee-shift", `${-distance}px`);
+    element.style.setProperty("--marquee-duration", `${clamp(distance / 26 + 7, 8, 24).toFixed(1)}s`);
+  }
+
+  function refreshPlayerMarquees() {
+    [titleEl, artistEl, albumEl].forEach(updateMarquee);
+    if (!queuePanel.hidden) updateMarquee(queueNowTitle);
+  }
+
+  function marqueeText(tagName, text) {
+    const element = document.createElement(tagName);
+    element.className = "marquee marquee-on-hover";
+    const inner = document.createElement("span");
+    inner.className = "marquee-inner";
+    inner.textContent = text;
+    element.append(inner);
+    return element;
+  }
+
+  function measureRowMarquees(row) {
+    row.querySelectorAll(".marquee-on-hover").forEach(updateMarquee);
   }
 
   function errorText(error) {
@@ -288,7 +401,24 @@
     return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
   }
 
-  function buildTheme(accentSeed, secondarySeed) {
+  // Four soft, dark-friendly colours for the drifting background fields.
+  function buildBlobs(seeds, accent, secondary) {
+    const tune = (color, fallbackHueShift) => {
+      const [h, s, l] = rgbToHsl(color[0], color[1], color[2]);
+      return hslToRgb((h + fallbackHueShift + 1) % 1, clamp(Math.max(s, 0.42) * 1.08, 0.45, 0.86), clamp(l, 0.44, 0.62));
+    };
+    const blobs = [];
+    const source = Array.isArray(seeds) ? seeds : [];
+    for (let i = 0; i < 4; i += 1) {
+      if (source[i]) blobs.push(tune(source[i], 0));
+      else if (i === 0) blobs.push(tune(accent, 0));
+      else if (i === 1) blobs.push(tune(secondary, 0));
+      else blobs.push(tune(i === 2 ? accent : secondary, i === 2 ? -0.08 : 0.09));
+    }
+    return blobs;
+  }
+
+  function buildTheme(accentSeed, secondarySeed, paletteSeeds = null) {
     const darkInk = [4, 18, 14];
     const lightInk = [249, 252, 250];
     const [ah, as, al] = rgbToHsl(accentSeed[0], accentSeed[1], accentSeed[2]);
@@ -361,6 +491,7 @@
       accentStrong,
       accentSecondary,
       accentInk: ink.ink,
+      blobs: buildBlobs(paletteSeeds, accent, accentSecondary),
     };
   }
 
@@ -424,6 +555,7 @@
       theme.accentStrong,
       theme.accentSecondary,
       theme.accentInk,
+      ...(theme.blobs || []),
     ]
       .map((color) => color.join("."))
       .join("|");
@@ -442,6 +574,9 @@
     nextLayer.style.setProperty("--layer-deep", rgbToCss(theme.deep));
     nextLayer.style.setProperty("--layer-accent", rgbToCss(theme.accent));
     nextLayer.style.setProperty("--layer-secondary", rgbToCss(theme.accentSecondary));
+    (theme.blobs || []).forEach((color, index) => {
+      nextLayer.style.setProperty(`--layer-blob-${index + 1}`, rgbToCss(color));
+    });
 
     const root = document.documentElement.style;
     root.setProperty("--bg-base", rgbToCss(theme.background));
@@ -494,7 +629,7 @@
       .filter((bin) => bin.weight > 0.01)
       .sort((a, b) => b.weight - a.weight);
     if (!ranked.length) {
-      return { accent: DEFAULT_ACCENT_SEED, secondary: DEFAULT_SECONDARY_SEED };
+      return { accent: DEFAULT_ACCENT_SEED, secondary: DEFAULT_SECONDARY_SEED, palette: null };
     }
     const primary = ranked[0];
     const accent = [
@@ -516,7 +651,21 @@
       const [h, s, l] = rgbToHsl(accent[0], accent[1], accent[2]);
       secondary = hslToRgb((h + 0.105) % 1, clamp(Math.max(s, 0.42), 0.42, 0.72), clamp(l + 0.04, 0.58, 0.7));
     }
-    return { accent, secondary };
+    // Up to four distinct hues (at least two bins apart) for the background.
+    const palette = [];
+    for (const bin of ranked) {
+      if (palette.length >= 4) break;
+      const distinct = palette.every((chosen) => {
+        const distance = Math.abs(chosen.index - bin.index);
+        return Math.min(distance, 24 - distance) >= 2;
+      });
+      if (distinct) palette.push(bin);
+    }
+    return {
+      accent,
+      secondary,
+      palette: palette.map((bin) => [bin.r / bin.weight, bin.g / bin.weight, bin.b / bin.weight].map(Math.round)),
+    };
   }
 
   function applyThemeFromCoverImage(image) {
@@ -525,7 +674,7 @@
       paletteContext.drawImage(image, 0, 0, 48, 48);
       const pixels = paletteContext.getImageData(0, 0, 48, 48).data;
       const seeds = extractThemeSeeds(pixels);
-      applyTheme(buildTheme(seeds.accent, seeds.secondary), true);
+      applyTheme(buildTheme(seeds.accent, seeds.secondary, seeds.palette), true);
     } catch {
       applyDefaultTheme(true);
     }
@@ -533,16 +682,119 @@
 
   // Cover transitions ---------------------------------------------------------
 
+  function setBackdrop(dataUrl) {
+    if (!dataUrl) {
+      backdropA.classList.remove("is-visible");
+      backdropB.classList.remove("is-visible");
+      return;
+    }
+    if (activeBackdrop.getAttribute("src") === dataUrl && activeBackdrop.classList.contains("is-visible")) return;
+    const next = activeBackdrop === backdropA ? backdropB : backdropA;
+    const reveal = () => {
+      next.classList.add("is-visible");
+      activeBackdrop.classList.remove("is-visible");
+      activeBackdrop = next;
+    };
+    next.onload = null;
+    if (next.getAttribute("src") === dataUrl && next.complete) {
+      reveal();
+      return;
+    }
+    next.onload = () => {
+      next.onload = null;
+      if (next.getAttribute("src") === dataUrl) reveal();
+    };
+    next.src = dataUrl;
+  }
+
+  function setQueueNowCover(dataUrl) {
+    if (dataUrl) {
+      if (queueNowCover.getAttribute("src") !== dataUrl) queueNowCover.src = dataUrl;
+      queueNowCover.hidden = false;
+    } else {
+      queueNowCover.hidden = true;
+      queueNowCover.removeAttribute("src");
+    }
+  }
+
   function showCoverPlaceholder() {
+    coverAnimations.forEach((animation) => animation.cancel());
+    coverAnimations = [];
     coverA.classList.remove("is-visible");
     coverB.classList.remove("is-visible");
     coverA.setAttribute("aria-hidden", "true");
     coverB.setAttribute("aria-hidden", "true");
     placeholder.hidden = false;
     activeCover = coverA;
+    activeCoverDataUrl = "";
+    setBackdrop("");
+    setQueueNowCover("");
   }
 
-  async function loadCover(track) {
+  // Next slides the new cover in from the right, Previous from the left; a
+  // track picked in another Spotify app simply crossfades.
+  function animateCoverSwap(outgoing, incoming, direction, hadCover) {
+    coverAnimations.forEach((animation) => animation.cancel());
+    coverAnimations = [];
+    if (!motionAllowed()) return;
+    if (hadCover && (direction === "next" || direction === "previous")) {
+      const sign = direction === "next" ? 1 : -1;
+      coverAnimations.push(
+        incoming.animate(
+          [
+            { transform: `translateX(${sign * 100}%) scale(1.06)`, filter: "brightness(1.08)" },
+            { transform: "translateX(0) scale(1)", filter: "brightness(1)" },
+          ],
+          { duration: 680, easing: SPRING },
+        ),
+        outgoing.animate(
+          [
+            { transform: "translateX(0) scale(1)", opacity: 1, visibility: "visible", filter: "brightness(1)" },
+            { transform: `translateX(${-sign * 34}%) scale(0.9)`, opacity: 0, visibility: "visible", filter: "brightness(0.55)" },
+          ],
+          { duration: 620, easing: EASE_OUT },
+        ),
+      );
+      return;
+    }
+    coverAnimations.push(
+      incoming.animate(
+        [
+          { opacity: 0, transform: "scale(1.05)", filter: "blur(6px)" },
+          { opacity: 1, transform: "scale(1)", filter: "blur(0)" },
+        ],
+        { duration: 560, easing: EASE_OUT },
+      ),
+    );
+    if (hadCover) {
+      coverAnimations.push(
+        outgoing.animate(
+          [
+            { opacity: 1, visibility: "visible" },
+            { opacity: 0, visibility: "visible" },
+          ],
+          { duration: 520, easing: "ease" },
+        ),
+      );
+    }
+  }
+
+  function attachPlaylistCover(art, url) {
+    const coverImage = document.createElement("img");
+    coverImage.alt = "";
+    coverImage.loading = "lazy";
+    coverImage.decoding = "async";
+    coverImage.draggable = false;
+    coverImage.addEventListener("error", () => coverImage.remove());
+    art.append(coverImage);
+    invoke("get_cover", { url })
+      .then((dataUrl) => {
+        coverImage.src = dataUrl;
+      })
+      .catch(() => coverImage.remove());
+  }
+
+  async function loadCover(track, direction = "fade") {
     const request = ++coverRequest;
     if (!track.coverUrl) {
       showCoverPlaceholder();
@@ -552,6 +804,14 @@
     try {
       const dataUrl = await invoke("get_cover", { url: track.coverUrl });
       if (request !== coverRequest) return;
+      const alt = `Cover for ${track.album || track.title}`;
+      const hadCover = activeCover.classList.contains("is-visible");
+      if (hadCover && dataUrl === activeCoverDataUrl) {
+        // Same album art: keep the image and acknowledge the new track.
+        activeCover.alt = alt;
+        if (motionAllowed()) restartClass(artFrame, "is-bumping");
+        return;
+      }
       const image = new Image();
       image.decoding = "async";
       await new Promise((resolve, reject) => {
@@ -561,9 +821,10 @@
       });
       if (request !== coverRequest) return;
 
-      const nextCover = activeCover === coverA ? coverB : coverA;
+      const outgoing = activeCover;
+      const nextCover = outgoing === coverA ? coverB : coverA;
       nextCover.src = dataUrl;
-      nextCover.alt = `Cover for ${track.album || track.title}`;
+      nextCover.alt = alt;
       nextCover.removeAttribute("aria-hidden");
       try {
         await nextCover.decode();
@@ -573,10 +834,14 @@
       if (request !== coverRequest) return;
 
       nextCover.classList.add("is-visible");
-      activeCover.classList.remove("is-visible");
-      activeCover.setAttribute("aria-hidden", "true");
+      outgoing.classList.remove("is-visible");
+      outgoing.setAttribute("aria-hidden", "true");
       activeCover = nextCover;
+      activeCoverDataUrl = dataUrl;
       placeholder.hidden = true;
+      animateCoverSwap(outgoing, nextCover, direction, hadCover);
+      setBackdrop(dataUrl);
+      setQueueNowCover(dataUrl);
       applyThemeFromCoverImage(image);
     } catch {
       if (request === coverRequest) {
@@ -586,29 +851,158 @@
     }
   }
 
+  // Track direction: explicit for buttons and keys, inferred for everything
+  // else (an earlier track coming back reads as "previous").
+  function noteDirection(direction) {
+    pendingDirection = direction;
+    pendingDirectionAt = performance.now();
+  }
+
+  function resolveDirection(uri, previousUri, fromSpotify) {
+    const recent = pendingDirection && performance.now() - pendingDirectionAt < 6000;
+    const explicit = recent ? pendingDirection : null;
+    pendingDirection = null;
+    let direction;
+    if (!previousUri) direction = "fade";
+    else if (explicit) direction = explicit;
+    else if (fromSpotify) direction = "fade";
+    else if (uriHistory.length >= 2 && uriHistory[uriHistory.length - 2] === uri) direction = "previous";
+    else direction = "next";
+    if (direction === "previous" && uriHistory.length >= 2 && uriHistory[uriHistory.length - 2] === uri) {
+      uriHistory.pop();
+    } else {
+      uriHistory.push(uri);
+      if (uriHistory.length > 60) uriHistory.shift();
+    }
+    return direction;
+  }
+
+  // Cover tilt and glare -------------------------------------------------------
+
+  function applyTilt() {
+    tiltFrame = 0;
+    if (!tiltPoint) return;
+    const { x, y } = tiltPoint;
+    const strength = immersive ? 5 : 8;
+    artTilt.style.setProperty("--tilt-x", `${(x * strength).toFixed(2)}deg`);
+    artTilt.style.setProperty("--tilt-y", `${(-y * strength).toFixed(2)}deg`);
+    artFrame.style.setProperty("--glare-x", `${((x + 0.5) * 100).toFixed(1)}%`);
+    artFrame.style.setProperty("--glare-y", `${((y + 0.5) * 100).toFixed(1)}%`);
+  }
+
+  function resetTilt() {
+    tiltPoint = null;
+    if (tiltFrame) cancelAnimationFrame(tiltFrame);
+    tiltFrame = 0;
+    artTilt.classList.remove("is-tilting");
+    artTilt.style.setProperty("--tilt-x", "0deg");
+    artTilt.style.setProperty("--tilt-y", "0deg");
+  }
+
+  artFrame.addEventListener("pointermove", (event) => {
+    if (!motionAllowed() || event.pointerType === "touch") return;
+    const rect = artFrame.getBoundingClientRect();
+    if (rect.width === 0) return;
+    tiltPoint = {
+      x: clamp((event.clientX - rect.left) / rect.width - 0.5, -0.5, 0.5),
+      y: clamp((event.clientY - rect.top) / rect.height - 0.5, -0.5, 0.5),
+    };
+    artTilt.classList.add("is-tilting");
+    if (!tiltFrame) tiltFrame = requestAnimationFrame(applyTilt);
+  });
+  artFrame.addEventListener("pointerleave", resetTilt);
+
+  // Keyboard feedback bezel ----------------------------------------------------
+
+  function showOsd(icon, text) {
+    setUseIcon(artOsdIcon, icon);
+    artOsdText.textContent = text;
+    window.clearTimeout(osdTimer);
+    restartClass(artOsd, "is-visible");
+    osdTimer = window.setTimeout(() => artOsd.classList.remove("is-visible"), 900);
+  }
+
   // Status toast --------------------------------------------------------------
 
-  function showMessage(message) {
+  const TOAST_ICONS = { info: "info", success: "check", error: "alert" };
+
+  function showMessage(message, kind = "error") {
     window.clearTimeout(actionTimer);
     window.clearTimeout(actionHideTimer);
-    actionMessage.textContent = message;
+    const tone = TOAST_ICONS[kind] ? kind : "info";
+    const duration = tone === "error" ? 5600 : 3400;
+    actionMessage.dataset.kind = tone;
+    actionMessage.style.setProperty("--toast-ms", `${duration}ms`);
+    setUseIcon(toastIcon, TOAST_ICONS[tone]);
+    toastText.textContent = message;
     actionMessage.hidden = false;
+    actionMessage.classList.remove("is-visible");
     void actionMessage.offsetWidth;
     actionMessage.classList.add("is-visible");
     actionTimer = window.setTimeout(() => {
       actionMessage.classList.remove("is-visible");
       actionHideTimer = window.setTimeout(() => {
         if (!actionMessage.classList.contains("is-visible")) actionMessage.hidden = true;
-      }, motionAllowed() ? 220 : 0);
-    }, 4600);
+      }, motionAllowed() ? 240 : 0);
+    }, duration);
   }
 
   async function command(name, args) {
     try {
       await invoke(name, args);
+      return true;
     } catch (error) {
-      showMessage(errorText(error));
+      showMessage(errorText(error), "error");
+      return false;
     }
+  }
+
+  // View transitions -----------------------------------------------------------
+
+  // Runs `update` inside a same-document view transition when the platform
+  // supports it and motion is allowed. `named` pairs elements by
+  // view-transition-name: `before` entries are named in the old state,
+  // `after` entries in the new one. Returns false when it ran immediately.
+  let viewTransitionCleanup = null;
+
+  function runViewTransition(kind, update, { before = [], after = [] } = {}) {
+    if (!motionAllowed() || typeof document.startViewTransition !== "function" || document.hidden) {
+      update();
+      return false;
+    }
+    if (viewTransitionCleanup) viewTransitionCleanup();
+    const usable = (element) => element && element.isConnected && element.getClientRects().length > 0;
+    const named = [];
+    const setName = ([element, name]) => {
+      if (!element) return;
+      element.style.viewTransitionName = name;
+      named.push(element);
+    };
+    const clearNames = () => named.forEach((element) => {
+      element.style.viewTransitionName = "";
+    });
+    document.documentElement.dataset.vt = kind;
+    before.filter(([element]) => usable(element)).forEach(setName);
+    const cleanup = () => {
+      clearNames();
+      if (document.documentElement.dataset.vt === kind) delete document.documentElement.dataset.vt;
+      if (viewTransitionCleanup === cleanup) viewTransitionCleanup = null;
+    };
+    viewTransitionCleanup = cleanup;
+    let transition;
+    try {
+      transition = document.startViewTransition(() => {
+        clearNames();
+        update();
+        after.filter(([element]) => usable(element)).forEach(setName);
+      });
+    } catch {
+      cleanup();
+      update();
+      return false;
+    }
+    transition.finished.finally(cleanup);
+    return true;
   }
 
   // Modal panels and accessibility --------------------------------------------
@@ -643,7 +1037,12 @@
   function syncPanelsUi() {
     applyLayerInertState();
     const top = topPanelEntry();
-    titlebarBack.hidden = !top;
+    titlebarBack.hidden = !top && !immersive;
+    const backLabel = top ? "Go back" : "Exit immersive view";
+    if (titlebarBack.getAttribute("aria-label") !== backLabel) {
+      titlebarBack.setAttribute("aria-label", backLabel);
+      titlebarBack.title = top ? "Go back (Esc)" : "Exit immersive view (Esc)";
+    }
     currentView = top ? top.el.dataset.panel || "player" : "player";
     if (app.dataset.view !== currentView) app.dataset.view = currentView;
     applyViewTone(currentView);
@@ -665,6 +1064,7 @@
 
   function showPanel(element, { returnFocus = null, initialFocus = null } = {}) {
     if (isPanelOpen(element)) return;
+    if (immersive) setImmersive(false, { animate: false });
     const existingTimer = panelTimers.get(element);
     if (existingTimer) {
       window.clearTimeout(existingTimer);
@@ -677,16 +1077,34 @@
           ? document.activeElement
           : null;
     panelStack.push({ el: element, returnFocus: focusOrigin });
-    element.hidden = false;
-    element.dataset.state = "opening";
-    void element.offsetWidth;
-    element.dataset.state = "open";
-    syncPanelsUi();
+    const origin = PANEL_ORIGINS.get(element);
+    const badge = element.querySelector(".panel-icon");
+    const reveal = (instant) => {
+      element.hidden = false;
+      element.classList.toggle("via-vt", instant);
+      if (instant) {
+        element.classList.add("is-instant");
+        element.dataset.state = "open";
+      } else {
+        element.dataset.state = "opening";
+        void element.offsetWidth;
+        element.dataset.state = "open";
+      }
+      syncPanelsUi();
+    };
+    const usedTransition = runViewTransition("forward", () => reveal(true), {
+      before: [[origin, "panel-icon"]],
+      after: [[badge, "panel-icon"]],
+    });
+    if (!usedTransition) reveal(false);
     const target = initialFocus || element;
     window.requestAnimationFrame(() => {
-      if (topPanelEntry()?.el === element && !element.hidden) {
-        target.focus({ preventScroll: true });
-      }
+      window.requestAnimationFrame(() => {
+        element.classList.remove("is-instant");
+        if (topPanelEntry()?.el === element && !element.hidden) {
+          target.focus({ preventScroll: true });
+        }
+      });
     });
   }
 
@@ -703,6 +1121,7 @@
       if (isPanelOpen(element)) return;
       element.hidden = true;
       element.dataset.state = "";
+      element.classList.remove("is-instant", "via-vt");
       panelTimers.delete(element);
       if (restoreFocus) {
         const candidate = entry.returnFocus;
@@ -720,12 +1139,24 @@
         if (target) target.focus({ preventScroll: true });
       }
     };
-    syncPanelsUi();
     if (immediate || !motionAllowed()) {
+      syncPanelsUi();
       element.dataset.state = "";
       finish();
       return;
     }
+    const origin = PANEL_ORIGINS.get(element);
+    const badge = element.querySelector(".panel-icon");
+    const usedTransition = runViewTransition(
+      "back",
+      () => {
+        syncPanelsUi();
+        finish();
+      },
+      { before: [[badge, "panel-icon"]], after: [[origin, "panel-icon"]] },
+    );
+    if (usedTransition) return;
+    syncPanelsUi();
     element.dataset.state = "closing";
     const timer = window.setTimeout(finish, 215);
     panelTimers.set(element, timer);
@@ -829,7 +1260,10 @@
 
   function goBack() {
     const top = topPanelEntry();
-    if (!top) return;
+    if (!top) {
+      if (immersive) setImmersive(false);
+      return;
+    }
     if (top.el === playlistPicker) {
       closePlaylistPicker();
       return;
@@ -1021,19 +1455,21 @@
     const request = ++onboardingRequest;
     onboardingLoading = true;
     onboardingPlaylists = [];
-    onboardingPickerList.replaceChildren();
     onboardingPickerError.hidden = true;
-    onboardingPickerStatus.hidden = false;
-    onboardingPickerStatus.textContent = "Loading your playlists…";
+    setLoadingStatus(onboardingPickerStatus, "Loading your playlists…");
+    renderSkeleton(onboardingPickerList, "playlist", 5);
     onboardingPickerSearch.disabled = true;
     onboardingPickerRefresh.disabled = true;
     try {
       const result = await invoke("list_user_playlists");
       if (request !== onboardingRequest || !onboardingActive) return;
       onboardingPlaylists = Array.isArray(result) ? result : [];
+      clearLoadingStatus(onboardingPickerStatus);
       renderOnboardingPlaylists(true);
     } catch (error) {
       if (request !== onboardingRequest || !onboardingActive) return;
+      clearLoadingStatus(onboardingPickerStatus);
+      onboardingPickerList.replaceChildren();
       onboardingPickerStatus.hidden = true;
       onboardingPickerErrorText.textContent = errorText(error);
       onboardingPickerError.hidden = false;
@@ -1089,20 +1525,12 @@
       art.setAttribute("aria-hidden", "true");
       art.textContent = Array.from(String(playlist.name || "").trim())[0]?.toUpperCase() || "♪";
       if (playlist.imageUrl) {
-        const coverImage = document.createElement("img");
-        coverImage.alt = "";
-        coverImage.loading = "lazy";
-        coverImage.decoding = "async";
-        coverImage.draggable = false;
-        coverImage.src = playlist.imageUrl;
-        coverImage.addEventListener("error", () => coverImage.remove());
-        art.append(coverImage);
+        attachPlaylistCover(art, playlist.imageUrl);
       }
 
       const copy = document.createElement("span");
       copy.className = "playlist-option-copy";
-      const name = document.createElement("strong");
-      name.textContent = playlist.name || "Untitled playlist";
+      const name = marqueeText("strong", playlist.name || "Untitled playlist");
       const meta = document.createElement("small");
       meta.textContent = `${count} item${count === 1 ? "" : "s"} · ${playlist.owner || "Spotify"}`;
       copy.append(name, meta);
@@ -1113,6 +1541,7 @@
       arrow.innerHTML = iconMarkup("chevron-right");
 
       button.append(art, copy, arrow);
+      button.addEventListener("pointerenter", () => measureRowMarquees(button), { once: true });
       button.addEventListener("click", () => chooseOnboardingPlaylist(playlist));
       item.append(button);
       onboardingPickerList.append(item);
@@ -1221,7 +1650,10 @@
     $("setting-launch-login").checked = Boolean(settings.launchAtLogin);
     $("setting-open-window").checked = Boolean(settings.openWindowOnLaunch);
     $("setting-shortcuts").checked = Boolean(settings.globalShortcutsEnabled);
-    settingsShuffleEnabled = settings.shuffleEnabled !== false;
+    const material = normalizeMaterial(settings.windowMaterial);
+    settingsForm.querySelectorAll('input[name="window-material"]').forEach((input) => {
+      input.checked = input.value === material;
+    });
     settingsOnboardingCompleted = Boolean(settings.onboardingCompleted);
     selectedPlaylistLabel.hidden = true;
     selectedPlaylistLabel.textContent = "";
@@ -1259,9 +1691,20 @@
       launchAtLogin: $("setting-launch-login").checked,
       openWindowOnLaunch: $("setting-open-window").checked,
       globalShortcutsEnabled: $("setting-shortcuts").checked,
-      shuffleEnabled: settingsShuffleEnabled,
+      windowMaterial: normalizeMaterial(
+        settingsForm.querySelector('input[name="window-material"]:checked')?.value,
+      ),
       onboardingCompleted: settingsOnboardingCompleted,
     };
+  }
+
+  function normalizeMaterial(value) {
+    return value === "mica" || value === "acrylic" ? value : "solid";
+  }
+
+  function applyMaterial(value) {
+    windowMaterial = normalizeMaterial(value);
+    document.documentElement.dataset.material = windowMaterial;
   }
 
   function showSettingsError(message, fieldId = null) {
@@ -1357,9 +1800,9 @@
     }
   }
 
-  function renderPlaylistOptions() {
+  function renderPlaylistOptions(fresh = false) {
     if (playlistsLoading) return;
-    const previousPositions = captureRowPositions(playlistPickerList);
+    const previousPositions = fresh === true ? new Map() : captureRowPositions(playlistPickerList);
     playlistPickerList.replaceChildren();
     if (!userPlaylists.length) {
       playlistPickerStatus.hidden = false;
@@ -1395,23 +1838,14 @@
       art.setAttribute("aria-hidden", "true");
       art.textContent = Array.from(String(playlist.name || "").trim())[0]?.toUpperCase() || "♪";
       if (playlist.imageUrl) {
-        // Lazy browser image loading keeps the picker light: the WebView only
-        // fetches thumbnails for visible rows and reuses its HTTP cache. The
-        // first letter remains as an instant fallback if the image fails.
-        const coverImage = document.createElement("img");
-        coverImage.alt = "";
-        coverImage.loading = "lazy";
-        coverImage.decoding = "async";
-        coverImage.draggable = false;
-        coverImage.src = playlist.imageUrl;
-        coverImage.addEventListener("error", () => coverImage.remove());
-        art.append(coverImage);
+        // Thumbnails go through the validated cover cache so the webview never
+        // fetches a playlist image URL directly.
+        attachPlaylistCover(art, playlist.imageUrl);
       }
 
       const copy = document.createElement("span");
       copy.className = "playlist-option-copy";
-      const name = document.createElement("strong");
-      name.textContent = playlist.name || "Untitled playlist";
+      const name = marqueeText("strong", playlist.name || "Untitled playlist");
       const meta = document.createElement("small");
       meta.textContent = `${count} item${count === 1 ? "" : "s"} · ${playlist.owner || "Spotify"}`;
       copy.append(name, meta);
@@ -1422,6 +1856,7 @@
       check.innerHTML = iconMarkup("check");
 
       button.append(art, copy, check);
+      button.addEventListener("pointerenter", () => measureRowMarquees(button), { once: true });
       button.addEventListener("click", () => choosePlaylist(playlist));
       item.append(button);
       playlistPickerList.append(item);
@@ -1447,18 +1882,20 @@
     if (playlistsLoading) return;
     playlistsLoading = true;
     userPlaylists = [];
-    playlistPickerList.replaceChildren();
     playlistPickerError.hidden = true;
-    playlistPickerStatus.hidden = false;
-    playlistPickerStatus.textContent = "Loading your playlists…";
+    setLoadingStatus(playlistPickerStatus, "Loading your playlists…");
+    renderSkeleton(playlistPickerList, "playlist", 5);
     playlistPickerSearch.disabled = true;
     playlistPickerRefresh.disabled = true;
     try {
       const result = await invoke("list_user_playlists");
       userPlaylists = Array.isArray(result) ? result : [];
       playlistsLoading = false;
-      renderPlaylistOptions();
+      clearLoadingStatus(playlistPickerStatus);
+      renderPlaylistOptions(true);
     } catch (error) {
+      clearLoadingStatus(playlistPickerStatus);
+      playlistPickerList.replaceChildren();
       playlistPickerStatus.hidden = true;
       playlistPickerErrorText.textContent = errorText(error);
       playlistPickerError.hidden = false;
@@ -1480,6 +1917,52 @@
     loadUserPlaylists();
   }
 
+  // Immersive view ------------------------------------------------------------
+
+  function scheduleIdle() {
+    window.clearTimeout(idleTimer);
+    app.classList.remove("is-idle");
+    if (!immersive) return;
+    idleTimer = window.setTimeout(() => {
+      if (immersive && !panelStack.length && !progressRange.classList.contains("is-active")) {
+        app.classList.add("is-idle");
+      }
+    }, 2600);
+  }
+
+  function setImmersive(on, { animate = true } = {}) {
+    if (on === immersive) return;
+    if (on && (panelStack.length || onboardingActive || !state?.track)) return;
+    const apply = () => {
+      immersive = on;
+      app.dataset.immersive = String(on);
+      artFrame.setAttribute("aria-label", on ? "Close immersive view" : "Open immersive view");
+      artFrame.title = on ? "Close immersive view (F or Esc)" : "Immersive view (F)";
+      syncPanelsUi();
+      resetTilt();
+      if (on) scheduleIdle();
+      window.requestAnimationFrame(refreshPlayerMarquees);
+    };
+    if (animate) {
+      runViewTransition("immersive", apply, {
+        before: [[artFrame, "art"]],
+        after: [[artFrame, "art"]],
+      });
+    } else {
+      apply();
+    }
+    window.clearTimeout(immersiveHintTimer);
+    app.classList.remove("show-immersive-hint");
+    if (on) {
+      app.classList.add("show-immersive-hint");
+      immersiveHintTimer = window.setTimeout(() => app.classList.remove("show-immersive-hint"), 2600);
+      scheduleIdle();
+    } else {
+      window.clearTimeout(idleTimer);
+      app.classList.remove("is-idle");
+    }
+  }
+
   // Playback controls and track information -----------------------------------
 
   function renderControls(next) {
@@ -1495,7 +1978,14 @@
     queueOpen.disabled = !ready && !setup;
     sleepOpen.disabled = !ready && !setup;
     progress.disabled = !ready || !next.track?.durationMs;
+    progressRange.classList.toggle("is-disabled", progress.disabled);
+    const previousState = playPause.dataset.state;
     playPause.dataset.state = buffering ? "buffering" : playing ? "playing" : "paused";
+    if (playing && previousState !== "playing" && lastPlaybackStatus && motionAllowed()) {
+      restartClass(playPause, "is-rippling");
+    }
+    lastPlaybackStatus = next.status || "";
+    if (immersive && !next.track) setImmersive(false, { animate: false });
     const playLabel = buffering ? "Loading track" : playing ? "Pause" : "Play";
     playPause.setAttribute("aria-label", playLabel);
     playPause.title = playLabel;
@@ -1511,21 +2001,22 @@
       : "Shuffle off: click to shuffle playback";
   }
 
-  function animateTrackText() {
+  function animateTrackText(direction = "fade") {
     trackTextAnimations.forEach((animation) => animation.cancel());
     trackTextAnimations = [];
     if (!motionAllowed()) return;
+    const sign = direction === "next" ? 1 : direction === "previous" ? -1 : 0;
+    const from = sign
+      ? { opacity: 0, transform: `translateX(${sign * 22}px)`, filter: "blur(4px)" }
+      : { opacity: 0, transform: "translateY(8px)", filter: "blur(3px)" };
     [titleEl, artistEl, albumEl].forEach((element, index) => {
       trackTextAnimations.push(
         element.animate(
-          [
-            { opacity: 0, transform: "translateY(6px)" },
-            { opacity: 1, transform: "translateY(0)" },
-          ],
+          [from, { opacity: 1, transform: "translate(0, 0)", filter: "blur(0)" }],
           {
-            duration: 280,
-            delay: index * 34,
-            easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+            duration: 520,
+            delay: index * 45,
+            easing: SPRING,
             fill: "backwards",
           },
         ),
@@ -1551,9 +2042,9 @@
       ? next.track.uri !== lastTextTrackUri
       : lastTextTrackUri !== null;
     if (title === lastTitle && artist === lastArtist && album === lastAlbum && !trackChanged) return;
-    titleEl.textContent = title;
-    artistEl.textContent = artist;
-    albumEl.textContent = album;
+    setMarqueeText(titleEl, title);
+    setMarqueeText(artistEl, artist);
+    setMarqueeText(albumEl, album);
     titleEl.title = title;
     artistEl.title = artist;
     albumEl.title = album;
@@ -1561,7 +2052,8 @@
     lastArtist = artist;
     lastAlbum = album;
     lastTextTrackUri = next.track ? next.track.uri : null;
-    if (next.track && trackChanged) animateTrackText();
+    if (next.track && trackChanged) animateTrackText(transitionDirection);
+    refreshPlayerMarquees();
   }
 
   function positionForDisplay(now = Date.now()) {
@@ -1588,18 +2080,26 @@
     setFill(progress, percent);
   }
 
+  function renderVolumeVisual(v) {
+    volumeValue.textContent = String(v);
+    setFill(volume, v);
+    volumeRow.dataset.muted = String(v === 0);
+    const level = v === 0 ? "0" : v < 50 ? "1" : "2";
+    if (volumeRow.dataset.level !== level) volumeRow.dataset.level = level;
+    const muteLabel = v === 0 ? "Restore volume" : "Mute";
+    if (muteButton.getAttribute("aria-label") !== muteLabel) {
+      muteButton.setAttribute("aria-label", muteLabel);
+      muteButton.title = `${muteLabel} (M)`;
+    }
+  }
+
   function renderVolume(volumePercent) {
     const v = clamp(Math.round(volumePercent), 0, 100);
     // While the slider moves, it shows its own position; the engine's
     // state may still describe an earlier step.
     if (volumeDragging) return;
     volume.value = String(v);
-    volumeValue.textContent = String(v);
-    setFill(volume, v);
-    volumeRow.dataset.muted = String(v === 0);
-    const muteLabel = v === 0 ? "Restore volume" : "Mute";
-    $("mute").setAttribute("aria-label", muteLabel);
-    $("mute").title = muteLabel;
+    renderVolumeVisual(v);
   }
 
   function sleepStatusText(timer) {
@@ -1617,10 +2117,35 @@
     return "No sleep timer is active.";
   }
 
+  // The ring shows the remaining share of the timer. When the timer was set
+  // outside this window, its length is rounded up to the next quarter hour.
+  function sleepFraction(timer) {
+    const endsAt = Number(timer.endsAtUnixMs || 0);
+    const remainingMs = Math.max(0, endsAt - Date.now());
+    if (sleepTotal.endsAt !== endsAt) {
+      const known = pendingSleepTotalMs && Date.now() - pendingSleepTotalAt < 8000 ? pendingSleepTotalMs : 0;
+      const quarter = 15 * 60 * 1000;
+      sleepTotal = {
+        endsAt,
+        totalMs: known || Math.max(quarter, Math.ceil(remainingMs / quarter) * quarter),
+      };
+      pendingSleepTotalMs = 0;
+    }
+    return sleepTotal.totalMs > 0 ? clamp(remainingMs / sleepTotal.totalMs, 0, 1) : 0;
+  }
+
   function renderSleep(next) {
     const timer = next?.sleepTimer || null;
     const active = Boolean(timer);
     const description = sleepStatusText(timer);
+    const kind = timer?.kind === "duration" || timer?.kind === "tracks" ? timer.kind : "";
+    if (sleepOpen.dataset.kind !== kind) sleepOpen.dataset.kind = kind;
+    if (kind === "duration") {
+      sleepOpen.style.setProperty("--sleep-fraction", sleepFraction(timer).toFixed(4));
+    } else if (kind === "tracks") {
+      const count = String(Math.max(0, Number(timer.remaining) || 0));
+      if (sleepCount.textContent !== count) sleepCount.textContent = count;
+    }
     sleepOpen.dataset.active = String(active);
     sleepOpen.title = active ? `Sleep timer: ${description}` : "Sleep timer";
     sleepOpen.setAttribute("aria-label", active ? `Sleep timer active: ${description}` : "Sleep timer");
@@ -1636,8 +2161,63 @@
     const title = track?.title || "Nothing playing";
     let artist = track?.artists?.length ? track.artists.join(", ") : "";
     if (track && state?.fromSpotify) artist = artist ? `${artist} \u00b7 from Spotify` : "From Spotify";
-    if (queueNowTitle.textContent !== title) queueNowTitle.textContent = title;
+    if (queueNowTitle.textContent !== title) {
+      setMarqueeText(queueNowTitle, title);
+      window.requestAnimationFrame(() => updateMarquee(queueNowTitle));
+    }
     if (queueNowArtist.textContent !== artist) queueNowArtist.textContent = artist;
+  }
+
+  // Skeleton rows while a list loads ------------------------------------------
+
+  function renderSkeleton(list, kind, count) {
+    const widths = [[68, 40], [54, 32], [74, 46], [60, 36], [48, 30], [70, 42], [58, 38]];
+    const rows = [];
+    for (let i = 0; i < count; i += 1) {
+      const row = document.createElement("li");
+      row.className = `skeleton-row${kind === "playlist" ? " is-tall" : ""}`;
+      row.setAttribute("aria-hidden", "true");
+      const [w1, w2] = widths[i % widths.length];
+      row.style.setProperty("--sk-w1", `${w1}%`);
+      row.style.setProperty("--sk-w2", `${w2}%`);
+      row.style.animationDelay = `${i * 40}ms`;
+      const lead = document.createElement("span");
+      lead.className = `sk ${kind === "playlist" ? "sk-art" : "sk-index"}`;
+      const lines = document.createElement("span");
+      lines.className = "sk-lines";
+      const line1 = document.createElement("span");
+      line1.className = "sk sk-line";
+      const line2 = document.createElement("span");
+      line2.className = "sk sk-line";
+      lines.append(line1, line2);
+      if (kind !== "search") row.append(lead);
+      row.append(lines);
+      if (kind !== "playlist") {
+        const pill = document.createElement("span");
+        pill.className = "sk sk-pill";
+        row.append(pill);
+      }
+      rows.push(row);
+    }
+    list.replaceChildren(...rows);
+  }
+
+  function setLoadingStatus(element, text) {
+    element.hidden = false;
+    element.textContent = text;
+    element.classList.add("visually-hidden");
+  }
+
+  function clearLoadingStatus(element) {
+    element.classList.remove("visually-hidden");
+  }
+
+  function equalizer() {
+    const eq = document.createElement("span");
+    eq.className = "eq";
+    eq.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < 4; i += 1) eq.append(document.createElement("i"));
+    return eq;
   }
 
   let spotifyQueueSignature = "";
@@ -1668,13 +2248,13 @@
         position.textContent = String(index + 1);
         const copy = document.createElement("span");
         copy.className = "queue-copy";
-        const title = document.createElement("strong");
-        title.textContent = track.title;
+        const title = marqueeText("strong", track.title);
         const artist = document.createElement("small");
         artist.textContent = track.artists?.length ? track.artists.join(", ") : "Unknown artist";
         copy.append(title, artist);
         main.append(position, copy);
         item.append(main);
+        item.addEventListener("pointerenter", () => measureRowMarquees(item), { once: true });
         return item;
       }),
     );
@@ -1716,12 +2296,13 @@
       position.textContent = String(index + 1);
       const copy = document.createElement("span");
       copy.className = "queue-copy";
-      const title = document.createElement("strong");
-      title.textContent = track.title;
+      const title = marqueeText("strong", track.title);
       const artist = document.createElement("small");
       artist.textContent = artists;
       copy.append(title, artist);
       main.append(position, copy);
+      item.addEventListener("pointerenter", () => measureRowMarquees(item), { once: true });
+      main.addEventListener("focus", () => measureRowMarquees(item), { once: true });
       main.addEventListener("click", () => runQueueAction(() => invoke("play_upcoming", { index })));
 
       const actions = document.createElement("div");
@@ -1734,7 +2315,7 @@
       next.setAttribute("aria-label", `Play ${track.title} next`);
       next.disabled = index === 0;
       next.addEventListener("click", () =>
-        runQueueAction(() => invoke("move_upcoming", { from: index, to: 0 })),
+        runQueueAction(() => invoke("move_upcoming", { from: index, to: 0 }), `${track.title} plays next.`),
       );
       const up = document.createElement("button");
       up.type = "button";
@@ -1768,9 +2349,8 @@
     queueError.hidden = true;
     if (showLoading) {
       queueLoading = true;
-      queueStatus.hidden = false;
-      queueStatus.textContent = "Loading the upcoming queue…";
-      queueList.replaceChildren();
+      setLoadingStatus(queueStatus, "Loading the upcoming queue…");
+      renderSkeleton(queueList, "queue", 6);
       queueCount.textContent = "";
     }
     try {
@@ -1778,17 +2358,20 @@
       if (request !== queueRequest) return;
       upNext = Array.isArray(items) ? items : [];
       queueLoading = false;
+      clearLoadingStatus(queueStatus);
       renderQueueList();
     } catch (error) {
       if (request !== queueRequest) return;
       queueLoading = false;
+      clearLoadingStatus(queueStatus);
+      queueList.replaceChildren();
       queueStatus.hidden = true;
       queueError.textContent = errorText(error);
       queueError.hidden = false;
     }
   }
 
-  async function runQueueAction(operation) {
+  async function runQueueAction(operation, successMessage = "") {
     if (queueLoading) return;
     queueLoading = true;
     queueError.hidden = true;
@@ -1798,6 +2381,7 @@
     try {
       const items = await operation();
       upNext = Array.isArray(items) ? items : upNext;
+      if (successMessage) showMessage(successMessage, "success");
     } catch (error) {
       queueError.textContent = errorText(error);
       queueError.hidden = false;
@@ -1882,15 +2466,17 @@
       main.setAttribute("aria-label", `Play ${track.title} by ${artists} now`);
       const copy = document.createElement("span");
       copy.className = "search-result-copy";
-      const title = document.createElement("strong");
-      title.textContent = track.title;
+      const title = marqueeText("strong", track.title);
       const artist = document.createElement("small");
       artist.textContent = track.album ? `${artists} · ${track.album}` : artists;
       copy.append(title, artist);
       const duration = document.createElement("span");
       duration.className = "search-duration";
       duration.textContent = formatTime(track.durationMs || 0);
-      main.append(copy, duration);
+      if (current) main.append(copy, equalizer(), duration);
+      else main.append(copy, duration);
+      item.addEventListener("pointerenter", () => measureRowMarquees(item), { once: true });
+      main.addEventListener("focus", () => measureRowMarquees(item), { once: true });
       main.addEventListener("click", async () => {
         searchError.hidden = true;
         try {
@@ -1933,18 +2519,20 @@
     searchLoading = true;
     searchError.hidden = true;
     searchNotice.hidden = true;
-    searchStatus.hidden = false;
-    searchStatus.textContent = "Loading the playlist…";
-    searchResults.replaceChildren();
+    setLoadingStatus(searchStatus, "Loading the playlist…");
+    renderSkeleton(searchResults, "search", 7);
     try {
       const items = await invoke("get_playlist_tracks");
       if (request !== searchRequest) return;
       searchTracks = Array.isArray(items) ? items : [];
       searchLoading = false;
+      clearLoadingStatus(searchStatus);
       renderSearchResults(true);
     } catch (error) {
       if (request !== searchRequest) return;
       searchLoading = false;
+      clearLoadingStatus(searchStatus);
+      searchResults.replaceChildren();
       searchStatus.hidden = true;
       searchError.textContent = errorText(error);
       searchError.hidden = false;
@@ -1982,11 +2570,12 @@
     if (isPanelOpen(sleepPanel)) hidePanel(sleepPanel);
   }
 
-  async function runSleepCommand(operation) {
+  async function runSleepCommand(operation, successMessage = "") {
     sleepError.hidden = true;
     try {
       await operation();
       if (state) renderSleep(state);
+      if (successMessage) showMessage(successMessage, "success");
     } catch (error) {
       sleepError.textContent = errorText(error);
       sleepError.hidden = false;
@@ -2000,7 +2589,12 @@
       sleepError.hidden = false;
       return;
     }
-    runSleepCommand(() => invoke("set_sleep_timer_duration", { minutes: value }));
+    pendingSleepTotalMs = value * 60 * 1000;
+    pendingSleepTotalAt = Date.now();
+    runSleepCommand(
+      () => invoke("set_sleep_timer_duration", { minutes: value }),
+      `Sleep timer set for ${value} minute${value === 1 ? "" : "s"}.`,
+    );
   }
 
   function setSleepTracks(tracks) {
@@ -2010,13 +2604,20 @@
       sleepError.hidden = false;
       return;
     }
-    runSleepCommand(() => invoke("set_sleep_timer_tracks", { tracks: value }));
+    runSleepCommand(
+      () => invoke("set_sleep_timer_tracks", { tracks: value }),
+      `Pausing after ${value} track${value === 1 ? "" : "s"}.`,
+    );
   }
 
   // State application ---------------------------------------------------------
 
   function applyState(next) {
     if (!next) return;
+    const previousUri = state?.track?.uri || lastTrackUri;
+    if (next.track && next.track.uri !== lastTrackUri) {
+      transitionDirection = resolveDirection(next.track.uri, previousUri, Boolean(next.fromSpotify));
+    }
     state = next;
     renderOverlay(next);
     renderText(next);
@@ -2040,7 +2641,7 @@
       renderProgress();
       if (next.track.uri !== lastTrackUri) {
         lastTrackUri = next.track.uri;
-        loadCover(next.track);
+        loadCover(next.track, transitionDirection);
       }
     } else {
       renderProgress(0);
@@ -2052,35 +2653,148 @@
     } else if (onboardingActive) {
       finishOnboardingUi();
     }
+    syncTaskbar(true);
+  }
+
+  // Taskbar progress (only while this window exists) ---------------------------
+
+  function syncTaskbar(force = false) {
+    const track = state?.track;
+    const status = state?.status;
+    let mode = "none";
+    if (track && track.durationMs > 0) {
+      if (status === "playing" || status === "buffering") mode = "playing";
+      else if (status === "paused") mode = "paused";
+    }
+    const position = mode === "none" ? 0 : Math.round(positionForDisplay());
+    const duration = mode === "none" ? 0 : track.durationMs;
+    const signature = `${mode}|${Math.floor(position / 1000)}|${duration}`;
+    if (!force && signature === taskbarSent) return;
+    taskbarSent = signature;
+    invoke("set_taskbar_progress", { mode, positionMs: position, durationMs: duration }).catch(() => {});
   }
 
   // Event wiring --------------------------------------------------------------
 
-  playPause.addEventListener("click", () => command("play_pause"));
-  nextButton.addEventListener("click", () => command("next"));
-  previousButton.addEventListener("click", () => command("previous"));
-  shuffleToggle.addEventListener("click", async () => {
+  function playNext() {
+    if (nextButton.disabled) return;
+    noteDirection("next");
+    if (motionAllowed()) restartClass(nextButton, "is-nudging-right");
+    command("next");
+  }
+
+  function playPrevious() {
+    if (previousButton.disabled) return;
+    noteDirection("previous");
+    if (motionAllowed()) restartClass(previousButton, "is-nudging-left");
+    command("previous");
+  }
+
+  function togglePlayback() {
+    if (playPause.disabled) return;
+    command("play_pause");
+  }
+
+  playPause.addEventListener("click", togglePlayback);
+  nextButton.addEventListener("click", playNext);
+  previousButton.addEventListener("click", playPrevious);
+  artFrame.addEventListener("click", () => setImmersive(!immersive));
+  artFrame.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      setImmersive(!immersive);
+    }
+  });
+  async function toggleShuffle({ feedback = false } = {}) {
     if (!state || shuffleToggle.disabled) return;
     const enabled = state.shuffleEnabled === false;
     shuffleToggle.disabled = true;
+    // Morph the glyph immediately; the engine state confirms it.
+    shuffleToggle.setAttribute("aria-pressed", String(enabled));
     try {
       await invoke("set_shuffle", { enabled });
+      if (feedback) showOsd("shuffle", enabled ? "Shuffle on" : "Playlist order");
       if (state) renderControls(state);
     } catch (error) {
-      showMessage(errorText(error));
-      if (state) renderControls(state);
+      showMessage(errorText(error), "error");
+      if (state) {
+        renderShuffle(state);
+        renderControls(state);
+      }
     }
+  }
+
+  shuffleToggle.addEventListener("click", () => toggleShuffle());
+
+  // Seeking moves the local position anchor at once so the projected time
+  // does not jump back before the engine confirms the new position.
+  function seekTo(target) {
+    if (!state?.track) return;
+    const position = clamp(Math.round(target), 0, state.track.durationMs || 0);
+    state.positionMs = position;
+    state.positionTimestampMs = Date.now();
+    renderProgress(position);
+    command("seek", { positionMs: position });
+  }
+
+  function rangeRatio(range, clientX) {
+    const input = range.querySelector(".slider");
+    const rect = input.getBoundingClientRect();
+    const thumb = parseFloat(getComputedStyle(range).getPropertyValue("--thumb")) || 16;
+    const usable = Math.max(1, rect.width - thumb);
+    return {
+      ratio: clamp((clientX - rect.left - thumb / 2) / usable, 0, 1),
+      x: clamp(clientX - rect.left, 18, rect.width - 18),
+    };
+  }
+
+  function showProgressTip(ratio, x) {
+    const duration = state?.track?.durationMs || 0;
+    progressTip.textContent = formatTime(ratio * duration);
+    progressRange.style.setProperty("--tip-x", `${x.toFixed(1)}px`);
+  }
+
+  progressRange.addEventListener("pointermove", (event) => {
+    if (progress.disabled) return;
+    progressRange.classList.add("is-hovering");
+    if (progressRange.classList.contains("is-active")) return;
+    const { ratio, x } = rangeRatio(progressRange, event.clientX);
+    showProgressTip(ratio, x);
   });
+  progressRange.addEventListener("pointerleave", () => progressRange.classList.remove("is-hovering"));
+  for (const range of [progressRange, volumeRange]) {
+    range.addEventListener("pointerdown", (event) => {
+      if (range.classList.contains("is-disabled")) return;
+      range.classList.add("is-active");
+      const release = () => {
+        range.classList.remove("is-active");
+        window.removeEventListener("pointerup", release);
+        window.removeEventListener("pointercancel", release);
+        if (immersive) scheduleIdle();
+      };
+      window.addEventListener("pointerup", release);
+      window.addEventListener("pointercancel", release);
+      if (range === progressRange) {
+        const { ratio, x } = rangeRatio(progressRange, event.clientX);
+        showProgressTip(ratio, x);
+      }
+    });
+  }
 
   progress.addEventListener("input", () => {
     if (!state?.track) return;
     scrubbing = true;
-    renderProgress(Number(progress.value));
+    const value = Number(progress.value);
+    renderProgress(value);
+    const duration = state.track.durationMs || 1;
+    const rect = progress.getBoundingClientRect();
+    const ratio = value / duration;
+    showProgressTip(ratio, clamp(8 + (rect.width - 16) * ratio, 18, rect.width - 18));
   });
   progress.addEventListener("change", () => {
     scrubbing = false;
-    const target = Math.round(Number(progress.value));
-    command("seek", { positionMs: target });
+    seekTo(Number(progress.value));
   });
 
   // The volume follows the slider while it moves, like a hardware fader:
@@ -2116,12 +2830,7 @@
     volumeDragging = true;
     volumeReleasePending = false;
     const value = Number(volume.value);
-    volumeValue.textContent = String(value);
-    setFill(volume, value);
-    volumeRow.dataset.muted = String(value === 0);
-    const muteLabel = value === 0 ? "Restore volume" : "Mute";
-    $("mute").setAttribute("aria-label", muteLabel);
-    $("mute").title = muteLabel;
+    renderVolumeVisual(value);
     sendVolume(value);
   });
   volume.addEventListener("change", () => {
@@ -2136,14 +2845,72 @@
     sendVolume(value);
   });
 
-  $("mute").addEventListener("click", () => {
+  function toggleMute({ feedback = false } = {}) {
     if (!state) return;
-    if (state.volume > 0) {
-      lastVolume = state.volume;
-      command("set_volume", { volume: 0 });
+    const current = volumeDragging ? Number(volume.value) : state.volume;
+    if (current > 0) {
+      lastVolume = current;
+      applyUserVolume(0);
+      if (feedback) showOsd("volume-off", "Muted");
     } else {
-      command("set_volume", { volume: lastVolume || 40 });
+      const restored = lastVolume || 40;
+      applyUserVolume(restored);
+      if (feedback) showOsd("volume-on", String(restored));
     }
+  }
+
+  // Volume changes from the mute button and keys use the same coalesced path
+  // as the slider, so the icon and fill respond immediately.
+  function applyUserVolume(value) {
+    const v = clamp(Math.round(value), 0, 100);
+    volumeDragging = true;
+    volumeReleasePending = false;
+    volume.value = String(v);
+    renderVolumeVisual(v);
+    sendVolume(v);
+    window.clearTimeout(volumeKeyTimer);
+    volumeKeyTimer = window.setTimeout(() => {
+      if (v > 0) lastVolume = v;
+      volumeReleasePending = true;
+      sendVolume(v);
+    }, 320);
+  }
+
+  function changeVolumeBy(delta) {
+    const current = volumeDragging ? Number(volume.value) : state?.volume ?? Number(volume.value);
+    const v = clamp(current + delta, 0, 100);
+    applyUserVolume(v);
+    showOsd(v === 0 ? "volume-off" : "volume-on", String(v));
+  }
+
+  function seekBy(delta) {
+    if (!state?.track || progress.disabled) return;
+    const duration = state.track.durationMs || 0;
+    const base = keyboardSeekTarget ?? positionForDisplay();
+    keyboardSeekTarget = clamp(base + delta, 0, duration);
+    scrubbing = true;
+    progress.value = String(Math.round(keyboardSeekTarget));
+    renderProgress(keyboardSeekTarget);
+    showOsd(delta > 0 ? "forward" : "rewind", formatTime(keyboardSeekTarget));
+    window.clearTimeout(keyboardSeekTimer);
+    keyboardSeekTimer = window.setTimeout(() => {
+      const target = keyboardSeekTarget;
+      keyboardSeekTarget = null;
+      scrubbing = false;
+      if (target !== null) seekTo(target);
+    }, 240);
+  }
+
+  muteButton.addEventListener("click", () => toggleMute());
+
+  // A mouse click should not leave a focus ring behind once a key is pressed
+  // later; keyboard activation (detail 0) keeps focus where it is.
+  document.addEventListener("click", (event) => {
+    if (event.detail === 0) return;
+    const control = event.target instanceof Element
+      ? event.target.closest(".icon-button, .play-button, .volume-icon, #art-frame, .titlebar-button")
+      : null;
+    if (control && control === document.activeElement) control.blur();
   });
 
   settingsOpen.addEventListener("click", openSettings);
@@ -2176,7 +2943,7 @@
     }
   });
   sleepCancel.addEventListener("click", () => {
-    runSleepCommand(() => invoke("clear_sleep_timer"));
+    runSleepCommand(() => invoke("clear_sleep_timer"), "Sleep timer turned off.");
   });
   browsePlaylists.addEventListener("click", openPlaylistPicker);
   playlistPickerRefresh.addEventListener("click", loadUserPlaylists);
@@ -2221,9 +2988,110 @@
     if (onboardingPhase === "tour") positionTourStep();
   });
 
+  function isTextEntry(element) {
+    if (!(element instanceof HTMLElement)) return false;
+    if (element.isContentEditable) return true;
+    if (element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) return true;
+    if (!(element instanceof HTMLInputElement)) return false;
+    return !["range", "checkbox", "radio", "button", "submit"].includes(element.type);
+  }
+
+  // Keys inside the window. They never apply while typing, while a panel or
+  // the first-run flow is open, or while the start/error overlay is shown.
+  function handlePlayerKey(event) {
+    const key = event.key;
+    const target = event.target;
+    const ctrl = event.ctrlKey || event.metaKey;
+    if (panelStack.length || onboardingActive || !overlay.hidden) return;
+    if (ctrl && key === ",") {
+      event.preventDefault();
+      openSettings();
+      return;
+    }
+    if (isTextEntry(target)) return;
+    if (event.altKey) return;
+    if (ctrl && (key === "f" || key === "F")) {
+      event.preventDefault();
+      openSearchPanel();
+      return;
+    }
+    if (ctrl && key === "ArrowRight") {
+      event.preventDefault();
+      playNext();
+      return;
+    }
+    if (ctrl && key === "ArrowLeft") {
+      event.preventDefault();
+      playPrevious();
+      return;
+    }
+    if (ctrl) return;
+    const onSlider = target instanceof HTMLInputElement && target.type === "range";
+    switch (key) {
+      case " ":
+      case "k":
+      case "K": {
+        // Space still activates a button reached with the keyboard.
+        const keyboardButton =
+          target instanceof HTMLElement &&
+          target !== artFrame &&
+          target.matches("button, [role='button'], summary, input[type='checkbox'], input[type='radio']") &&
+          target.matches(":focus-visible");
+        if (key === " " && keyboardButton) return;
+        event.preventDefault();
+        togglePlayback();
+        break;
+      }
+      case "ArrowRight":
+      case "ArrowLeft": {
+        event.preventDefault();
+        const sign = key === "ArrowRight" ? 1 : -1;
+        if (onSlider && target === volume) changeVolumeBy(sign * 5);
+        else seekBy(sign * (event.shiftKey ? 15000 : 5000));
+        break;
+      }
+      case "ArrowUp":
+      case "ArrowDown":
+        event.preventDefault();
+        changeVolumeBy(key === "ArrowUp" ? 5 : -5);
+        break;
+      case "m":
+      case "M":
+        event.preventDefault();
+        toggleMute({ feedback: true });
+        break;
+      case "s":
+      case "S":
+        event.preventDefault();
+        toggleShuffle({ feedback: true });
+        break;
+      case "/":
+        event.preventDefault();
+        openSearchPanel();
+        break;
+      case "q":
+      case "Q":
+        event.preventDefault();
+        openQueuePanel();
+        break;
+      case "t":
+      case "T":
+        event.preventDefault();
+        openSleepPanel();
+        break;
+      case "f":
+      case "F":
+        event.preventDefault();
+        setImmersive(!immersive);
+        break;
+      default:
+        break;
+    }
+  }
+
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
-      if (panelStack.length) {
+      if (panelStack.length || immersive) {
         event.preventDefault();
         goBack();
       }
@@ -2237,7 +3105,24 @@
       if (onboardingActive) {
         trapFocusWithin(onboardingPhase === "tour" ? tourOverlay : onboardingPicker, event);
       }
+      return;
     }
+    if (event.defaultPrevented || event.isComposing) return;
+    handlePlayerKey(event);
+    if (immersive) scheduleIdle();
+  });
+
+  app.addEventListener("pointermove", () => {
+    if (immersive) scheduleIdle();
+  });
+
+  let resizeFrame = 0;
+  window.addEventListener("resize", () => {
+    if (resizeFrame) return;
+    resizeFrame = window.requestAnimationFrame(() => {
+      resizeFrame = 0;
+      refreshPlayerMarquees();
+    });
   });
 
   settingsForm.addEventListener("submit", async (event) => {
@@ -2254,9 +3139,17 @@
     settingsSave.disabled = true;
     settingsSave.textContent = "Saving…";
     try {
-      await invoke("save_settings", { settings: next });
+      const previousMaterial = windowMaterial;
+      const saved = await invoke("save_settings", { settings: next });
+      const material = normalizeMaterial(saved?.windowMaterial ?? next.windowMaterial);
+      applyMaterial(material);
       closeSettings();
-      showMessage("Settings saved.");
+      showMessage(
+        previousMaterial === "solid" && material !== "solid"
+          ? "Settings saved. The new window material appears the next time the window opens."
+          : "Settings saved.",
+        "success",
+      );
     } catch (error) {
       showSettingsError(errorText(error));
     } finally {
@@ -2287,10 +3180,21 @@
   titlebarBack.addEventListener("click", goBack);
   titlebar.addEventListener("mousedown", (event) => {
     if (event.button !== 0 || event.target.closest("button")) return;
-    invoke("start_window_drag").catch(() => {});
+    invoke("start_window_drag").catch((error) => {
+      console.debug("Could not start the window drag", error);
+    });
   });
   windowMinimize.addEventListener("click", () => command("minimize_window"));
-  windowClose.addEventListener("click", () => command("close_window"));
+  windowClose.addEventListener("click", () => {
+    if (!motionAllowed()) {
+      command("close_window");
+      return;
+    }
+    app.classList.add("is-leaving");
+    window.setTimeout(async () => {
+      if (!(await command("close_window"))) app.classList.remove("is-leaving");
+    }, 140);
+  });
 
   document.addEventListener("visibilitychange", syncMotionVisibility);
   if (REDUCED_MOTION.addEventListener) {
@@ -2302,10 +3206,19 @@
   applyTheme(DEFAULT_THEME, false);
   syncMotionVisibility();
   syncPanelsUi();
+  // The entrance animation plays once per window; layout changes afterwards
+  // (immersive view, panels) must not replay it.
+  window.setTimeout(() => {
+    app.classList.remove("is-entering");
+  }, 1100);
 
   async function initialize() {
     await listen("player-state", (event) => applyState(event.payload));
-    const initial = await invoke("get_state");
+    const [initial, settings] = await Promise.all([
+      invoke("get_state"),
+      invoke("get_settings").catch(() => null),
+    ]);
+    if (settings) applyMaterial(settings.windowMaterial);
     applyState(initial);
     // The engine emits position events only when Soloist's anchor changes.
     // This small 4 Hz display timer runs only while a window exists and only
@@ -2317,6 +3230,7 @@
       if (state?.sleepTimer?.kind === "duration") {
         renderSleep(state);
       }
+      syncTaskbar();
     }, 250);
   }
 

@@ -1,7 +1,7 @@
 //! OxyTune command-line client.
 //!
 //! This binary wires the UI-independent core to a small terminal interface:
-//! `login`, `playlists`, `tracks`, and `play`. Playback is delegated to the official
+//! `login`, `pair`, `playlists`, `tracks`, and `play`. Playback is delegated to the official
 //! Spotify Soloist daemon, and a live playlist sync runs while tracks play.
 //! It intentionally has no Tauri dependency.
 

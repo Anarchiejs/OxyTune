@@ -5,23 +5,18 @@ param(
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
-    # The desktop and CLI binaries differ only by case. Windows cannot keep both
-    # names in target\release, so build and stage them one at a time.
+    # Cargo outputs use distinct names so Windows can keep both binaries in
+    # target\release. The installer still ships the CLI as cli\oxytune.exe.
     $staging = Join-Path $repoRoot "target\installer-staging"
     if (Test-Path -LiteralPath $staging) {
         Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction Stop
     }
     New-Item -ItemType Directory -Force -Path (Join-Path $staging "cli") -ErrorAction Stop | Out-Null
 
-    cargo clean --release -p oxytune-app
-    cargo build --release --locked -p oxytune-app
+    cargo build --release --locked -p oxytune-app -p oxytune-cli
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\OxyTune.exe") -Destination (Join-Path $staging "OxyTune.exe") -Force -ErrorAction Stop
-
-    cargo clean --release -p oxytune-cli
-    cargo build --release --locked -p oxytune-cli
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\oxytune.exe") -Destination (Join-Path $staging "cli\oxytune.exe") -Force -ErrorAction Stop
+    Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\oxytune-cli.exe") -Destination (Join-Path $staging "cli\oxytune.exe") -Force -ErrorAction Stop
 
     $candidates = @(
         (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),

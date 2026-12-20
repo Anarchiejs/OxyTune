@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import platform
@@ -32,6 +33,13 @@ DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
 DASHBOARD_URL = "https://developer.spotify.com/dashboard"
 SOLOIST_KEY_URL = "https://developer.spotify.com/dashboard/soloist"
 SOLOIST_DOWNLOAD_BASE = "https://soloist-builds.spotifycdn.com"
+SOLOIST_SHA256 = {
+    "soloist_release_windows_x86_64.zip": "3573ca3c398f706994cf0883d5a1af846553f1831f26c54c5162b06949e9c9ce",
+    "soloist_release_osx_arm64.tar.gz": "a0c3234af1530757a5b6d8436fb13888d232a7bf9f3187cca8b19a21dc681d6d",
+    "soloist_release_x86_64.tar.gz": "c1fdaab68f5b0fabb3f6fcbc4c74fa835f4dbfa86fe1ce01077e9f39889a3162",
+    "soloist_release_arm64.tar.gz": "bacd291d2cbc4d412d2fbcafa713d7a5ea07024d495ff8a9beb90477b31b9fab",
+    "soloist_release_arm32.tar.gz": "dce42a44de654226eca6e7fab25db7f62d419d8183fa8615cbf164ad6fbe25c8",
+}
 VS_BUILD_TOOLS_URL = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
 WEBVIEW2_BOOTSTRAPPER_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 MIN_RUST_VERSION = (1, 85)
@@ -136,6 +144,8 @@ def open_url(url: str) -> None:
 
 
 def download_file(url: str, destination: Path) -> None:
+    if not url.startswith("https://"):
+        raise InstallerError(f"Refusing a non-HTTPS download: {url}")
     detail(f"Downloading {url}")
     request = urllib.request.Request(url, headers={"User-Agent": "OxyTune-installer"})
     try:
@@ -144,6 +154,49 @@ def download_file(url: str, destination: Path) -> None:
                 shutil.copyfileobj(response, target, length=1024 * 1024)
     except (urllib.error.URLError, OSError) as error:
         raise InstallerError(f"Could not download {url}: {error}") from error
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_soloist_archive(asset: str, archive: Path) -> None:
+    expected = SOLOIST_SHA256.get(asset)
+    if not expected:
+        raise InstallerError(f"No pinned SHA-256 is recorded for {asset}.")
+    actual = sha256_file(archive)
+    if actual != expected:
+        archive.unlink(missing_ok=True)
+        raise InstallerError(
+            f"The downloaded Soloist archive {asset} did not match the pinned SHA-256."
+        )
+
+
+def safe_extract_zip(archive: Path, destination: Path) -> None:
+    destination = destination.resolve()
+    with zipfile.ZipFile(archive) as bundle:
+        for info in bundle.infolist():
+            target = (destination / info.filename).resolve()
+            if destination not in target.parents and target != destination:
+                raise InstallerError(f"Refusing an unsafe archive path: {info.filename}")
+        bundle.extractall(destination)
+
+
+def safe_extract_tar(archive: Path, destination: Path) -> None:
+    destination = destination.resolve()
+    with tarfile.open(archive, "r:*") as bundle:
+        for member in bundle.getmembers():
+            target = (destination / member.name).resolve()
+            if destination not in target.parents and target != destination:
+                raise InstallerError(f"Refusing an unsafe archive path: {member.name}")
+        try:
+            bundle.extractall(destination, filter="data")
+        except TypeError:
+            bundle.extractall(destination)
 
 
 def prepend_path(directory: Path) -> None:
@@ -552,13 +605,12 @@ def download_soloist(asset: str) -> Path:
     try:
         archive = workspace / asset
         download_file(f"{SOLOIST_DOWNLOAD_BASE}/{asset}", archive)
+        verify_soloist_archive(asset, archive)
         detail("Extracting Spotify Soloist")
         if zipfile.is_zipfile(archive):
-            with zipfile.ZipFile(archive) as bundle:
-                bundle.extractall(workspace)
+            safe_extract_zip(archive, workspace)
         elif tarfile.is_tarfile(archive):
-            with tarfile.open(archive, "r:*") as bundle:
-                bundle.extractall(workspace)
+            safe_extract_tar(archive, workspace)
         else:
             raise InstallerError(f"The downloaded file is not a supported archive: {asset}")
 
@@ -614,10 +666,6 @@ def store_soloist_api_key(soloist: Path, data_dir: Path) -> None:
             return
 
         print("Soloist could not store that API key.")
-        if completed.stderr.strip():
-            print(completed.stderr.strip())
-        if completed.stdout.strip():
-            print(completed.stdout.strip())
         if not ask_yes_no("Try entering the API key again?"):
             raise InstallerError("Soloist needs a valid API key before playback can work.")
 

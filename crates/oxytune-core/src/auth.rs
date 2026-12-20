@@ -315,6 +315,7 @@ impl Authenticator {
                 "the redirect URI is empty".to_owned(),
             ));
         }
+        RedirectTarget::parse(&config.redirect_uri)?;
 
         let http = Client::builder()
             .timeout(TOKEN_HTTP_TIMEOUT)
@@ -492,7 +493,11 @@ impl Authenticator {
             }
         };
 
-        serde_json::from_slice(&bytes)
+        let decoded = decode_token_cache(&bytes).map_err(|reason| AuthError::InvalidCache {
+            path: self.config.cache_path.clone(),
+            reason,
+        })?;
+        serde_json::from_slice(&decoded)
             .map(Some)
             .map_err(|error| AuthError::InvalidCache {
                 path: self.config.cache_path.clone(),
@@ -542,6 +547,11 @@ impl Authenticator {
                 path: path.clone(),
                 reason: format!("could not serialize the token cache: {error}"),
             })?;
+        let serialized =
+            encode_token_cache(&serialized).map_err(|reason| AuthError::InvalidCache {
+                path: path.clone(),
+                reason,
+            })?;
 
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -569,17 +579,7 @@ impl Authenticator {
             });
         }
 
-        #[cfg(windows)]
-        if path.exists() {
-            if let Err(source) = fs::remove_file(path) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(AuthError::CacheIo {
-                    path: path.clone(),
-                    source,
-                });
-            }
-        }
-        fs::rename(&temp_path, path).map_err(|source| {
+        replace_file(&temp_path, path).map_err(|source| {
             let _ = fs::remove_file(&temp_path);
             AuthError::CacheIo {
                 path: path.clone(),
@@ -846,6 +846,11 @@ struct RedirectTarget {
     path: String,
 }
 
+/// Checks that a redirect URI is an HTTP loopback address with an explicit port.
+pub fn validate_redirect_uri(redirect_uri: &str) -> Result<(), AuthError> {
+    RedirectTarget::parse(redirect_uri).map(|_| ())
+}
+
 impl RedirectTarget {
     fn parse(redirect_uri: &str) -> Result<Self, AuthError> {
         let url = Url::parse(redirect_uri).map_err(|error| {
@@ -1034,10 +1039,12 @@ fn interpret_callback_request(
     };
 
     if parameter("state") != Some(expected_state) {
+        // Ignore a mismatched callback so another local process cannot abort
+        // the in-progress login. CSRF is still rejected.
         return CallbackInterpretation {
             status: 400,
             page: FAILED_PAGE,
-            outcome: CallbackOutcome::Finished(Err(AuthError::StateMismatch)),
+            outcome: CallbackOutcome::Ignore,
         };
     }
 
@@ -1151,6 +1158,126 @@ fn with_trailing_slash(value: &str) -> String {
     }
 }
 
+const TOKEN_CACHE_MAGIC: &[u8] = b"OXYTUNE1";
+
+fn encode_token_cache(plain: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    {
+        let protected = dpapi_protect(plain)?;
+        let mut encoded = TOKEN_CACHE_MAGIC.to_vec();
+        encoded.extend_from_slice(&protected);
+        Ok(encoded)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(plain.to_vec())
+    }
+}
+
+fn decode_token_cache(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if let Some(protected) = bytes.strip_prefix(TOKEN_CACHE_MAGIC) {
+        #[cfg(windows)]
+        {
+            return dpapi_unprotect(protected);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = protected;
+            return Err("this token cache was protected on Windows".to_owned());
+        }
+    }
+    Ok(bytes.to_vec())
+}
+
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if to.exists() {
+            let backup = to.with_extension("json.bak");
+            let _ = fs::remove_file(&backup);
+            fs::rename(to, &backup)?;
+            match fs::rename(from, to) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = fs::rename(&backup, to);
+                    Err(error)
+                }
+            }
+        } else {
+            fs::rename(from, to)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+#[cfg(windows)]
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: plain.len() as u32,
+        pbData: plain.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        // SAFETY: `plain` stays alive for the call; DPAPI allocates `output`
+        // with LocalAlloc and we copy then LocalFree it.
+        CryptProtectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .map_err(|error| format!("could not protect the token cache: {error}"))?;
+        let protected = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
+        Ok(protected)
+    }
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(protected: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: protected.len() as u32,
+        pbData: protected.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        // SAFETY: `protected` stays alive for the call; DPAPI allocates
+        // `output` with LocalAlloc and we copy then LocalFree it.
+        CryptUnprotectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .map_err(|error| format!("could not unprotect the token cache: {error}"))?;
+        let plain = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
+        Ok(plain)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1252,10 +1379,7 @@ mod tests {
             &redirect,
             "expected",
         );
-        assert!(matches!(
-            wrong_state.outcome,
-            CallbackOutcome::Finished(Err(AuthError::StateMismatch))
-        ));
+        assert!(matches!(wrong_state.outcome, CallbackOutcome::Ignore));
 
         let favicon = interpret_callback_request(&request("/favicon.ico"), &redirect, "expected");
         assert_eq!(favicon.status, 404);
@@ -1364,8 +1488,10 @@ mod tests {
         assert!(summary.cache_path.ends_with("token.json"));
         assert!(summary.scopes.contains(&"streaming".to_owned()));
 
-        let cache: serde_json::Value =
-            serde_json::from_slice(&fs::read(&fixture.cache_path).unwrap()).unwrap();
+        let cache: serde_json::Value = serde_json::from_slice(
+            &decode_token_cache(&fs::read(&fixture.cache_path).unwrap()).unwrap(),
+        )
+        .unwrap();
         assert_eq!(cache["access_token"], "access-1");
         assert_eq!(cache["refresh_token"], "refresh-1");
         assert_eq!(cache["client_id"], "test-client-id");
@@ -1575,8 +1701,8 @@ mod tests {
         format!("{}v1/", server.base_url())
     }
 
-    #[allow(dead_code)]
-    fn assert_error_is_send_sync() {
+    #[test]
+    fn auth_error_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<AuthError>();
     }

@@ -27,6 +27,9 @@ pub struct QueuedTrack {
     pub position_in_cycle: usize,
     /// Number of scheduled entries in the current cycle.
     pub cycle_len: usize,
+    /// Zero-based index of this occurrence in the current playlist listing.
+    /// Duplicate URIs stay distinct through this index.
+    pub playlist_index: usize,
 }
 
 /// What [`ShuffledQueue::sync_playlist`] changed in the remaining queue.
@@ -173,14 +176,15 @@ impl ShuffledQueue {
             return None;
         }
         let old_current = self.current.clone()?;
-        let current_index = self.tracks.iter().position(|track| {
-            track.id == old_current.track.id && track.uri == old_current.track.uri
-        })?;
+        let current_index = self.occurrence_index(&old_current)?;
         let len = self.tracks.len();
-        let previous_track = self.tracks[(current_index + len - 1) % len].clone();
-        if let Some(index) = self.upcoming.iter().position(|entry| {
-            entry.track.id == previous_track.id && entry.track.uri == previous_track.uri
-        }) {
+        let previous_index = (current_index + len - 1) % len;
+        let previous_track = self.tracks[previous_index].clone();
+        if let Some(index) = self
+            .upcoming
+            .iter()
+            .position(|entry| entry.playlist_index == previous_index)
+        {
             self.upcoming.remove(index);
         }
         self.upcoming.push_front(old_current);
@@ -189,6 +193,7 @@ impl ShuffledQueue {
             cycle: self.cycle.max(1),
             position_in_cycle: 0,
             cycle_len: len,
+            playlist_index: previous_index,
         };
         self.current = Some(previous.clone());
         Some(previous)
@@ -216,8 +221,14 @@ impl ShuffledQueue {
             };
             let len = self.tracks.len();
             let mut order = Vec::with_capacity(len);
-            order.extend(self.tracks[index..].iter().cloned());
-            order.extend(self.tracks[..index].iter().cloned());
+            order.extend(
+                self.tracks[index..]
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(offset, track)| (index + offset, track)),
+            );
+            order.extend(self.tracks[..index].iter().cloned().enumerate());
             self.install_cycle(order);
             return true;
         }
@@ -232,7 +243,9 @@ impl ShuffledQueue {
         let Some(index) = self.upcoming.iter().position(|slot| slot.track.uri == uri) else {
             return false;
         };
-        let chosen = self.upcoming.remove(index).expect("index was just located");
+        let Some(chosen) = self.upcoming.remove(index) else {
+            return false;
+        };
         if let Some(previous) = self.current.replace(chosen) {
             self.upcoming.push_front(previous);
         }
@@ -260,18 +273,14 @@ impl ShuffledQueue {
             return;
         }
         let len = self.tracks.len();
-        let Some(current) = self.current.as_ref().map(|entry| entry.track.clone()) else {
+        let Some(current) = self.current.clone() else {
             self.start_cycle(rng, None);
             return;
         };
-        let Some(current_index) = self
-            .tracks
-            .iter()
-            .position(|track| track.id == current.id && track.uri == current.uri)
-        else {
+        let Some(current_index) = self.occurrence_index(&current) else {
             // The current track was removed from the playlist while playing.
             // Keep it current and queue a fresh cycle for everything else.
-            let mut order = self.tracks.clone();
+            let mut order = self.indexed_tracks();
             if enabled {
                 order.shuffle(rng);
             }
@@ -279,11 +288,11 @@ impl ShuffledQueue {
             return;
         };
 
-        let natural_rest: Vec<PlaylistTrack> = (0..len)
+        let natural_rest: Vec<(usize, PlaylistTrack)> = (0..len)
             .cycle()
             .skip(current_index + 1)
             .take(len - 1)
-            .map(|index| self.tracks[index].clone())
+            .map(|index| (index, self.tracks[index].clone()))
             .collect();
         let mut rest = if enabled {
             let mut rest = natural_rest.clone();
@@ -297,7 +306,7 @@ impl ShuffledQueue {
         };
 
         let mut order = Vec::with_capacity(len);
-        order.push(current);
+        order.push((current_index, current.track));
         order.append(&mut rest);
         self.install_cycle(order);
     }
@@ -320,10 +329,9 @@ impl ShuffledQueue {
         if from >= len || to >= len || from == to {
             return false;
         }
-        let entry = self
-            .upcoming
-            .remove(from)
-            .expect("from was checked against the queue length");
+        let Some(entry) = self.upcoming.remove(from) else {
+            return false;
+        };
         self.upcoming.insert(to, entry);
         true
     }
@@ -350,7 +358,13 @@ impl ShuffledQueue {
         {
             return false;
         }
-        let Some(track) = self.tracks.iter().find(|track| track.uri == uri).cloned() else {
+        let Some((playlist_index, track)) = self
+            .tracks
+            .iter()
+            .enumerate()
+            .find(|(_, track)| track.uri == uri)
+            .map(|(index, track)| (index, track.clone()))
+        else {
             return false;
         };
         let cycle = self
@@ -368,6 +382,7 @@ impl ShuffledQueue {
             cycle,
             position_in_cycle: 0,
             cycle_len,
+            playlist_index,
         });
         true
     }
@@ -392,14 +407,14 @@ impl ShuffledQueue {
             }
             return Some(selected);
         }
-        let selected = self.upcoming.get(index)?.track.clone();
-        let playlist_index = self
-            .tracks
-            .iter()
-            .position(|track| track.id == selected.id && track.uri == selected.uri)?;
+        let selected = self.upcoming.get(index)?.clone();
+        let playlist_index = self.occurrence_index(&selected)?;
         let len = self.tracks.len();
-        let order: Vec<PlaylistTrack> = (0..len)
-            .map(|offset| self.tracks[(playlist_index + offset) % len].clone())
+        let order: Vec<(usize, PlaylistTrack)> = (0..len)
+            .map(|offset| {
+                let index = (playlist_index + offset) % len;
+                (index, self.tracks[index].clone())
+            })
             .collect();
         self.install_cycle(order);
         self.current.clone()
@@ -415,7 +430,6 @@ impl ShuffledQueue {
         uri: &str,
         rng: &mut R,
     ) -> Option<QueuedTrack> {
-        let selected_index = self.tracks.iter().position(|track| track.uri == uri)?;
         if self
             .current
             .as_ref()
@@ -424,9 +438,18 @@ impl ShuffledQueue {
             return self.current.clone();
         }
         if !self.shuffle {
+            let selected_index = self
+                .upcoming
+                .iter()
+                .find(|entry| entry.track.uri == uri)
+                .and_then(|entry| self.occurrence_index(entry))
+                .or_else(|| self.tracks.iter().position(|track| track.uri == uri))?;
             let len = self.tracks.len();
-            let order: Vec<PlaylistTrack> = (0..len)
-                .map(|offset| self.tracks[(selected_index + offset) % len].clone())
+            let order: Vec<(usize, PlaylistTrack)> = (0..len)
+                .map(|offset| {
+                    let index = (selected_index + offset) % len;
+                    (index, self.tracks[index].clone())
+                })
                 .collect();
             self.install_cycle(order);
             return self.current.clone();
@@ -438,13 +461,14 @@ impl ShuffledQueue {
         {
             return self.play_upcoming(index);
         }
-        let selected = self.tracks[selected_index].clone();
-        let mut rest: Vec<PlaylistTrack> = self
+        let selected_index = self.tracks.iter().position(|track| track.uri == uri)?;
+        let selected = (selected_index, self.tracks[selected_index].clone());
+        let mut rest: Vec<(usize, PlaylistTrack)> = self
             .tracks
             .iter()
             .enumerate()
             .filter(|(index, _)| *index != selected_index)
-            .map(|(_, track)| track.clone())
+            .map(|(index, track)| (index, track.clone()))
             .collect();
         rest.shuffle(rng);
         let mut order = Vec::with_capacity(rest.len() + 1);
@@ -540,6 +564,7 @@ impl ShuffledQueue {
         }
 
         self.tracks = new_tracks;
+        self.refresh_playlist_indices();
 
         if self.current.is_none() {
             // There is no active walk to preserve. Rebuild the schedule from
@@ -625,6 +650,7 @@ impl ShuffledQueue {
                     cycle: target_cycle,
                     position_in_cycle: target_next_position + offset,
                     cycle_len: target_total_len,
+                    playlist_index: _new_index,
                 },
             );
         }
@@ -641,6 +667,7 @@ impl ShuffledQueue {
             }
         }
 
+        self.refresh_playlist_indices();
         QueueSyncReport {
             added: added_count,
             removed: removed_actual,
@@ -668,7 +695,7 @@ impl ShuffledQueue {
             };
         }
         let Some(current) = self.current.as_ref().cloned() else {
-            let order = self.tracks.clone();
+            let order = self.indexed_tracks();
             self.install_upcoming_cycle(order);
             return QueueSyncReport {
                 added,
@@ -676,15 +703,11 @@ impl ShuffledQueue {
                 remaining: self.upcoming.len(),
             };
         };
-        let Some(current_index) = self
-            .tracks
-            .iter()
-            .position(|track| track.id == current.track.id && track.uri == current.track.uri)
-        else {
+        let Some(current_index) = self.occurrence_index(&current) else {
             // The current track was removed from the playlist: keep it
             // playing and restart ordered options from the first position.
             self.history.clear();
-            let order = self.tracks.clone();
+            let order = self.indexed_tracks();
             self.install_upcoming_cycle(order);
             return QueueSyncReport {
                 added,
@@ -694,12 +717,18 @@ impl ShuffledQueue {
         };
 
         let len = self.tracks.len();
-        let natural_rest: Vec<PlaylistTrack> = (0..len - 1)
-            .map(|offset| self.tracks[(current_index + 1 + offset) % len].clone())
+        let natural_rest: Vec<(usize, PlaylistTrack)> = (0..len - 1)
+            .map(|offset| {
+                let index = (current_index + 1 + offset) % len;
+                (index, self.tracks[index].clone())
+            })
             .collect();
         let mut upcoming_order = natural_rest.clone();
         if let Some(uri) = pinned_uri {
-            if let Some(index) = upcoming_order.iter().position(|track| track.uri == uri) {
+            if let Some(index) = upcoming_order
+                .iter()
+                .position(|(_, track)| track.uri == uri)
+            {
                 let pinned = upcoming_order.remove(index);
                 upcoming_order.insert(0, pinned);
             }
@@ -710,15 +739,17 @@ impl ShuffledQueue {
         current_entry.cycle = cycle;
         current_entry.position_in_cycle = 0;
         current_entry.cycle_len = len;
+        current_entry.playlist_index = current_index;
         self.current = Some(current_entry);
         self.upcoming = upcoming_order
             .into_iter()
             .enumerate()
-            .map(|(offset, track)| QueuedTrack {
+            .map(|(offset, (playlist_index, track))| QueuedTrack {
                 track,
                 cycle,
                 position_in_cycle: offset + 1,
                 cycle_len: len,
+                playlist_index,
             })
             .collect();
         self.history.clear();
@@ -729,14 +760,64 @@ impl ShuffledQueue {
         }
     }
 
+    fn indexed_tracks(&self) -> Vec<(usize, PlaylistTrack)> {
+        self.tracks.iter().cloned().enumerate().collect()
+    }
+
+    fn occurrence_index(&self, entry: &QueuedTrack) -> Option<usize> {
+        if self
+            .tracks
+            .get(entry.playlist_index)
+            .is_some_and(|track| track.id == entry.track.id && track.uri == entry.track.uri)
+        {
+            return Some(entry.playlist_index);
+        }
+        self.tracks
+            .iter()
+            .position(|track| track.id == entry.track.id && track.uri == entry.track.uri)
+    }
+
+    fn refresh_playlist_indices(&mut self) {
+        let mut used = vec![false; self.tracks.len()];
+        let tracks = self.tracks.clone();
+        let assign = |entry: &mut QueuedTrack, used: &mut [bool]| {
+            if tracks
+                .get(entry.playlist_index)
+                .is_some_and(|track| track.id == entry.track.id && track.uri == entry.track.uri)
+                && !used[entry.playlist_index]
+            {
+                used[entry.playlist_index] = true;
+                return;
+            }
+            if let Some(index) = tracks.iter().enumerate().find_map(|(index, track)| {
+                (!used[index] && track.id == entry.track.id && track.uri == entry.track.uri)
+                    .then_some(index)
+            }) {
+                used[index] = true;
+                entry.playlist_index = index;
+            }
+        };
+        if let Some(current) = self.current.as_mut() {
+            assign(current, &mut used);
+        }
+        for slot in &mut self.upcoming {
+            assign(slot, &mut used);
+        }
+        for slot in &mut self.history {
+            assign(slot, &mut used);
+        }
+    }
+
     fn start_cycle<R: Rng + ?Sized>(&mut self, rng: &mut R, last_played_uri: Option<String>) {
-        let mut order = self.tracks.clone();
+        let mut order = self.indexed_tracks();
         if self.shuffle {
             order.shuffle(rng);
             if order.len() > 1 {
                 if let Some(last_uri) = last_played_uri.as_deref() {
-                    if order[0].uri == last_uri {
-                        if let Some(other) = order.iter().position(|track| track.uri != last_uri) {
+                    if order[0].1.uri == last_uri {
+                        if let Some(other) =
+                            order.iter().position(|(_, track)| track.uri != last_uri)
+                        {
                             order.swap(0, other);
                         }
                     }
@@ -746,35 +827,38 @@ impl ShuffledQueue {
         self.install_upcoming_cycle(order);
     }
 
-    fn install_upcoming_cycle(&mut self, order: Vec<PlaylistTrack>) {
+    fn install_upcoming_cycle(&mut self, order: Vec<(usize, PlaylistTrack)>) {
         self.cycle = self.cycle.saturating_add(1);
         let cycle = self.cycle;
         let len = order.len();
         self.upcoming = order
             .into_iter()
             .enumerate()
-            .map(|(position, track)| QueuedTrack {
+            .map(|(position, (playlist_index, track))| QueuedTrack {
                 track,
                 cycle,
                 position_in_cycle: position,
                 cycle_len: len,
+                playlist_index,
             })
             .collect();
     }
 
-    fn install_cycle(&mut self, order: Vec<PlaylistTrack>) {
+    fn install_cycle(&mut self, order: Vec<(usize, PlaylistTrack)>) {
         self.cycle = self.cycle.saturating_add(1);
         let cycle = self.cycle;
         let len = order.len();
-        let mut entries = order
-            .into_iter()
-            .enumerate()
-            .map(|(position, track)| QueuedTrack {
-                track,
-                cycle,
-                position_in_cycle: position,
-                cycle_len: len,
-            });
+        let mut entries =
+            order
+                .into_iter()
+                .enumerate()
+                .map(|(position, (playlist_index, track))| QueuedTrack {
+                    track,
+                    cycle,
+                    position_in_cycle: position,
+                    cycle_len: len,
+                    playlist_index,
+                });
         self.current = entries.next();
         self.upcoming = entries.collect();
         self.history.clear();
@@ -1527,5 +1611,45 @@ mod tests {
             .unwrap();
         assert_eq!(selected.track.uri, upcoming_second);
         assert_eq!(shuffled.current().unwrap().track.uri, upcoming_second);
+    }
+
+    #[test]
+    fn ordered_navigation_uses_the_current_duplicate_occurrence() {
+        let tracks = vec![track("a"), track("b"), track("a"), track("c")];
+        let mut rng = StdRng::seed_from_u64(19);
+        let mut queue = ShuffledQueue::new_with_shuffle(tracks, &mut rng, false);
+        assert_eq!(queue.next(&mut rng).unwrap().playlist_index, 0);
+        assert_eq!(queue.next(&mut rng).unwrap().playlist_index, 1);
+        let second_a = queue.next(&mut rng).unwrap();
+        assert_eq!(second_a.track.id, "a");
+        assert_eq!(second_a.playlist_index, 2);
+        let previous = queue.previous().unwrap();
+        assert_eq!(previous.track.id, "b");
+        assert_eq!(previous.playlist_index, 1);
+
+        let mut queue = ShuffledQueue::new_with_shuffle(
+            vec![track("a"), track("b"), track("a"), track("c")],
+            &mut rng,
+            false,
+        );
+        let _ = queue.next(&mut rng).unwrap();
+        let upcoming_second_a = queue
+            .upcoming_entries()
+            .position(|entry| entry.playlist_index == 2)
+            .unwrap();
+        let selected = queue.play_upcoming(upcoming_second_a).unwrap();
+        assert_eq!(selected.playlist_index, 2);
+        assert_eq!(queue.previous().unwrap().track.id, "b");
+        assert_eq!(queue.current().unwrap().playlist_index, 1);
+
+        queue.set_shuffle(true, &mut rng);
+        assert_eq!(queue.current().unwrap().playlist_index, 1);
+        queue.set_shuffle(false, &mut rng);
+        assert_eq!(queue.current().unwrap().playlist_index, 1);
+        assert_eq!(
+            queue.upcoming_entries().next().unwrap().playlist_index,
+            2,
+            "ordered rest starts after the current duplicate occurrence"
+        );
     }
 }

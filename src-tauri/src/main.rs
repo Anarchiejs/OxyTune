@@ -6,6 +6,8 @@
 mod covers;
 mod media;
 mod settings;
+mod taskbar;
+mod tray;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -15,16 +17,14 @@ use oxytune_core::{
     playlist::{list_user_playlists as fetch_user_playlists, UserPlaylist},
 };
 use settings::{AppSettings, SettingsState};
-use tauri::{
-    image::Image,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tracing_subscriber::EnvFilter;
+
+const DESKTOP_LOG_FILTER: &str =
+    "warn,oxytune_core=info,oxytune_app=info,OxyTune=info,oxytune=info";
 
 const GLOBAL_SHORTCUTS: [(&str, &str); 4] = [
     ("CmdOrCtrl+Alt+Shift+Space", "play_pause"),
@@ -186,6 +186,17 @@ fn close_window(window: tauri::WebviewWindow) -> Result<(), String> {
     window.close().map_err(|error| error.to_string())
 }
 
+/// Taskbar-button progress, sent by the open window about once a second.
+#[tauri::command]
+fn set_taskbar_progress(mode: String, position_ms: u64, duration_ms: u64, app: AppHandle) {
+    taskbar::set_progress(
+        &app,
+        taskbar::ProgressMode::parse(&mode),
+        position_ms,
+        duration_ms,
+    );
+}
+
 #[tauri::command]
 async fn save_settings(
     settings: AppSettings,
@@ -194,7 +205,10 @@ async fn save_settings(
     engine: State<'_, EngineHandle>,
 ) -> Result<AppSettings, String> {
     let previous = state.current();
-    let next = settings.normalized();
+    let mut next = settings.normalized();
+    // Shuffle is a live mode persisted by the header, tray, and shortcut.
+    // A Settings save must not rewrite a stale form snapshot.
+    next.shuffle_enabled = previous.shuffle_enabled;
     next.validate()?;
 
     let shortcuts_changed = previous.global_shortcuts_enabled != next.global_shortcuts_enabled;
@@ -215,6 +229,7 @@ async fn save_settings(
             return Err(error);
         }
     }
+    let material_changed = previous.window_material != next.window_material;
     let saved = match state.save(next) {
         Ok(saved) => saved,
         Err(error) => {
@@ -251,10 +266,10 @@ async fn save_settings(
             .update_preferences(init.remember_volume, init.poll_interval)
             .await?;
     }
-    if !engine_changed && previous.shuffle_enabled != saved.shuffle_enabled {
-        // Shuffle is normally saved immediately by the header toggle; if a
-        // settings form ever changes it, apply it live without reloading.
-        engine.set_shuffle(saved.shuffle_enabled).await?;
+    if material_changed {
+        if let Some(window) = app.get_webview_window("main") {
+            apply_window_material(&window, &saved.window_material);
+        }
     }
     Ok(saved)
 }
@@ -303,7 +318,8 @@ fn main() {
             clear_sleep_timer,
             minimize_window,
             start_window_drag,
-            close_window
+            close_window,
+            set_taskbar_progress
         ])
         .on_page_load(move |_webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
@@ -356,9 +372,9 @@ fn main() {
             let media_started = std::time::Instant::now();
             media::init(app.handle());
             let media_ms = media_started.elapsed().as_millis() as u64;
-            spawn_state_bridge(app.handle().clone(), engine);
             let tray_started = std::time::Instant::now();
-            build_tray(app.handle())?;
+            tray::build(app.handle())?;
+            spawn_state_bridge(app.handle().clone(), engine);
             let tray_ms = tray_started.elapsed().as_millis() as u64;
 
             let mut window_ms = 0_u64;
@@ -387,7 +403,10 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("failed to build the OxyTune desktop application");
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "failed to build the OxyTune desktop application");
+            std::process::exit(1);
+        });
 
     app.run(|app, event| {
         if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
@@ -401,8 +420,12 @@ fn main() {
             if label == "main" {
                 if matches!(event, tauri::WindowEvent::Destroyed) {
                     schedule_working_set_trim(app, std::time::Duration::from_millis(800));
-                } else if matches!(event, tauri::WindowEvent::ThemeChanged(_)) {
-                    refresh_tray_theme(app);
+                } else if matches!(
+                    event,
+                    tauri::WindowEvent::ThemeChanged(_)
+                        | tauri::WindowEvent::ScaleFactorChanged { .. }
+                ) {
+                    tray::refresh_theme(app);
                 }
             }
         }
@@ -428,6 +451,7 @@ fn schedule_working_set_trim(app: &AppHandle, delay: std::time::Duration) {
             use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
             // Passing usize::MAX for both sizes asks Windows to trim as much
             // of the working set as possible.
+            // SAFETY: trims only this process; called after the main window is gone.
             if let Err(error) =
                 unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) }
             {
@@ -444,8 +468,7 @@ fn schedule_working_set_trim(app: &AppHandle, delay: std::time::Duration) {
 fn init_logging() {
     // The binary target is named OxyTune; keep the legacy lowercase target
     // directive as well so both names retain the same curated log level.
-    let filter =
-        EnvFilter::new("warn,oxytune_core=info,oxytune_app=info,OxyTune=info,oxytune=info");
+    let filter = EnvFilter::new(DESKTOP_LOG_FILTER);
     // A GUI-subsystem process has no terminal stdout/stderr. Keep a small
     // per-user log so startup/backend errors remain diagnosable.
     let log_file = settings::config_dir().ok().and_then(|config_dir| {
@@ -478,12 +501,23 @@ fn spawn_state_bridge(app: AppHandle, engine: EngineHandle) {
         let mut state = engine.subscribe();
         let mut previous_track_uri: Option<String> = None;
         let mut pending_notification_uri: Option<String> = None;
+        let mut thumb_playing: Option<bool> = None;
+        // Apply the initial snapshot too, so the tray is right before the
+        // first change arrives.
+        let mut first = true;
         loop {
-            if state.changed().await.is_err() {
+            if !first && state.changed().await.is_err() {
                 break;
             }
+            first = false;
             let snapshot = state.borrow_and_update().clone();
             media::update(&app, &snapshot);
+            tray::update(&app, &snapshot);
+            let playing = matches!(snapshot.status.as_str(), "playing" | "buffering");
+            if thumb_playing != Some(playing) {
+                thumb_playing = Some(playing);
+                taskbar::set_playing(&app, playing);
+            }
 
             let current_track_uri = snapshot.track.as_ref().map(|track| track.uri.clone());
             if current_track_uri != previous_track_uri {
@@ -565,21 +599,8 @@ fn set_global_shortcuts(app: &AppHandle, enabled: bool) -> Result<(), String> {
                     "previous" => engine.previous().await,
                     "next" => engine.next().await,
                     "shuffle" => {
-                        let enabled = !engine.snapshot().shuffle_enabled;
-                        match engine.set_shuffle(enabled).await {
-                            Ok(()) => {
-                                if let Err(error) =
-                                    app_for_task.state::<SettingsState>().set_shuffle(enabled)
-                                {
-                                    tracing::warn!(
-                                        %error,
-                                        "Could not persist the shuffle shortcut setting"
-                                    );
-                                }
-                                Ok(())
-                            }
-                            Err(error) => Err(error),
-                        }
+                        toggle_shuffle(&app_for_task);
+                        Ok(())
                     }
                     _ => Ok(()),
                 };
@@ -598,7 +619,43 @@ fn set_global_shortcuts(app: &AppHandle, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn show_window(app: &AppHandle) {
+/// Flips shuffle in the engine and persists it, exactly like the header
+/// toggle. Used by the global shortcut and the tray menu.
+pub(crate) fn toggle_shuffle(app: &AppHandle) {
+    let app = app.clone();
+    let engine = app.state::<EngineHandle>().inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let enabled = !engine.snapshot().shuffle_enabled;
+        match engine.set_shuffle(enabled).await {
+            Ok(()) => {
+                if let Err(error) = app.state::<SettingsState>().set_shuffle(enabled) {
+                    let _ = engine.set_shuffle(!enabled).await;
+                    tracing::warn!(%error, "Could not persist the shuffle setting");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "Could not toggle shuffle"),
+        }
+    });
+}
+
+fn window_effects(material: &str) -> Option<tauri::utils::config::WindowEffectsConfig> {
+    use tauri::window::{Effect, EffectsBuilder};
+    match material {
+        "mica" => Some(EffectsBuilder::new().effect(Effect::MicaDark).build()),
+        "acrylic" => Some(EffectsBuilder::new().effect(Effect::Acrylic).build()),
+        _ => None,
+    }
+}
+
+/// Applies a material to the open window. Mica/Acrylic need the window to have
+/// been created transparent; switching from Solid shows on the next opening.
+fn apply_window_material(window: &tauri::WebviewWindow, material: &str) {
+    if let Err(error) = window.set_effects(window_effects(material)) {
+        tracing::debug!(%error, material, "Could not apply the window material");
+    }
+}
+
+pub(crate) fn show_window(app: &AppHandle) {
     *WINDOW_SHOW_REQUESTED
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -607,11 +664,16 @@ fn show_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        schedule_tray_refresh(app);
+        tray::schedule_theme_refresh(app);
         return;
     }
     let (width, height) = preferred_window_size(app);
-    let result = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    let material = app
+        .try_state::<SettingsState>()
+        .map(|settings| settings.current().window_material)
+        .unwrap_or_else(|| "solid".to_owned());
+    let effects = window_effects(&material);
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("OxyTune")
         .inner_size(width, height)
         .min_inner_size(360.0, 480.0)
@@ -619,17 +681,24 @@ fn show_window(app: &AppHandle) {
         .maximizable(false)
         .decorations(false)
         .shadow(true)
-        .background_color(tauri::window::Color(7, 16, 15, 255))
-        .center()
-        .build();
-    match result {
+        .center();
+    builder = match effects {
+        // A material needs a transparent window so DWM can paint behind the page.
+        Some(effects) => builder
+            .transparent(true)
+            .background_color(tauri::window::Color(0, 0, 0, 0))
+            .effects(effects),
+        None => builder.background_color(tauri::window::Color(7, 16, 15, 255)),
+    };
+    match builder.build() {
         Ok(window) => {
             apply_rounded_corners(&window);
-            // Refresh the notification-area icon after the window build is queued,
-            // so a theme change while windowless never slows down reopening.
-            schedule_tray_refresh(app);
+            // Thumbnail buttons and the tray refresh are queued after the build,
+            // so they never delay the window's first paint.
+            taskbar::attach(app);
+            tray::schedule_theme_refresh(app);
         }
-        Err(error) => eprintln!("could not create the OxyTune window: {error}"),
+        Err(error) => tracing::error!(%error, "Could not create the OxyTune window"),
     }
 }
 
@@ -644,6 +713,8 @@ fn apply_rounded_corners(window: &tauri::WebviewWindow) {
     };
     let preference = DWMWCP_ROUND;
     unsafe {
+        // SAFETY: `hwnd` belongs to the live main window; the preference value
+        // is a stack DWORD whose size matches DWMWA_WINDOW_CORNER_PREFERENCE.
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -656,83 +727,8 @@ fn apply_rounded_corners(window: &tauri::WebviewWindow) {
 #[cfg(not(windows))]
 fn apply_rounded_corners(_window: &tauri::WebviewWindow) {}
 
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open OxyTune", true, None::<&str>)?;
-    let toggle = MenuItem::with_id(app, "play_pause", "Play / Pause", true, None::<&str>)?;
-    let next_item = MenuItem::with_id(app, "next", "Next Track", true, None::<&str>)?;
-    let previous_item = MenuItem::with_id(app, "previous", "Previous Track", true, None::<&str>)?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit OxyTune", true, None::<&str>)?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &open,
-            &toggle,
-            &next_item,
-            &previous_item,
-            &separator,
-            &quit,
-        ],
-    )?;
-
-    TrayIconBuilder::with_id("main")
-        .icon(tray_icon(app))
-        .tooltip("OxyTune")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => show_window(app),
-            "play_pause" => {
-                let engine = app.state::<EngineHandle>().inner().clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = engine.play_pause().await {
-                        tracing::warn!(%error, "tray play/pause failed");
-                    }
-                });
-            }
-            "next" => {
-                let engine = app.state::<EngineHandle>().inner().clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = engine.next().await {
-                        tracing::warn!(%error, "tray next failed");
-                    }
-                });
-            }
-            "previous" => {
-                let engine = app.state::<EngineHandle>().inner().clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = engine.previous().await {
-                        tracing::warn!(%error, "tray previous failed");
-                    }
-                });
-            }
-            "quit" => {
-                let app = app.clone();
-                let engine = app.state::<EngineHandle>().inner().clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = engine.shutdown().await;
-                    app.exit(0);
-                });
-            }
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_window(tray.app_handle());
-            }
-        })
-        .build(app)?;
-    Ok(())
-}
-
 const DEFAULT_WINDOW_WIDTH: f64 = 448.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 736.0;
-const TRAY_SIZES: [u32; 8] = [16, 20, 24, 28, 32, 36, 40, 48];
 
 /// Keeps the compact player inside the primary monitor's work area, including
 /// at larger Windows display scales, without delaying window creation.
@@ -749,116 +745,36 @@ fn preferred_window_size(app: &AppHandle) -> (f64, f64) {
     (width, height)
 }
 
-fn tray_target_size(scale: f64) -> u32 {
-    let desired = (16.0 * scale).round() as i32;
-    TRAY_SIZES
-        .iter()
-        .copied()
-        .min_by_key(|size| ((*size as i32) - desired).abs())
-        .unwrap_or(32)
-}
-
-fn tray_rgba(on_light_taskbar: bool, size: u32) -> &'static [u8] {
-    match (on_light_taskbar, size) {
-        (false, 16) => &include_bytes!("../icons/tray/raw/tray-on-dark-16.rgba")[..],
-        (false, 20) => &include_bytes!("../icons/tray/raw/tray-on-dark-20.rgba")[..],
-        (false, 24) => &include_bytes!("../icons/tray/raw/tray-on-dark-24.rgba")[..],
-        (false, 28) => &include_bytes!("../icons/tray/raw/tray-on-dark-28.rgba")[..],
-        (false, 32) => &include_bytes!("../icons/tray/raw/tray-on-dark-32.rgba")[..],
-        (false, 36) => &include_bytes!("../icons/tray/raw/tray-on-dark-36.rgba")[..],
-        (false, 40) => &include_bytes!("../icons/tray/raw/tray-on-dark-40.rgba")[..],
-        (false, 48) => &include_bytes!("../icons/tray/raw/tray-on-dark-48.rgba")[..],
-        (true, 16) => &include_bytes!("../icons/tray/raw/tray-on-light-16.rgba")[..],
-        (true, 20) => &include_bytes!("../icons/tray/raw/tray-on-light-20.rgba")[..],
-        (true, 24) => &include_bytes!("../icons/tray/raw/tray-on-light-24.rgba")[..],
-        (true, 28) => &include_bytes!("../icons/tray/raw/tray-on-light-28.rgba")[..],
-        (true, 32) => &include_bytes!("../icons/tray/raw/tray-on-light-32.rgba")[..],
-        (true, 36) => &include_bytes!("../icons/tray/raw/tray-on-light-36.rgba")[..],
-        (true, 40) => &include_bytes!("../icons/tray/raw/tray-on-light-40.rgba")[..],
-        (true, 48) => &include_bytes!("../icons/tray/raw/tray-on-light-48.rgba")[..],
-        _ => &include_bytes!("../icons/tray/raw/tray-on-dark-32.rgba")[..],
-    }
-}
-
-fn tray_icon(app: &AppHandle) -> Image<'static> {
-    let scale = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .map(|monitor| monitor.scale_factor())
-        .unwrap_or(1.0);
-    let size = tray_target_size(scale);
-    let on_light_taskbar = taskbar_uses_light_theme();
-    Image::new(tray_rgba(on_light_taskbar, size), size, size)
-}
-
-fn refresh_tray_theme(app: &AppHandle) {
-    let Some(tray) = app.tray_by_id("main") else {
-        return;
-    };
-    if let Err(error) = tray.set_icon(Some(tray_icon(app))) {
-        tracing::debug!(%error, "Could not refresh the tray icon");
-    }
-}
-
-fn schedule_tray_refresh(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        refresh_tray_theme(&app);
-    });
-}
-
-#[cfg(windows)]
-fn taskbar_uses_light_theme() -> bool {
-    use windows::{
-        core::w,
-        Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
-    };
-
-    let mut light_theme: u32 = 0;
-    let mut data_size = std::mem::size_of::<u32>() as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("SystemUsesLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut light_theme as *mut u32 as *mut _),
-            Some(&mut data_size),
-        )
-    };
-    status.is_ok() && light_theme != 0
-}
-
-#[cfg(not(windows))]
-fn taskbar_uses_light_theme() -> bool {
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn tray_icon_size_follows_display_scale() {
-        assert_eq!(tray_target_size(1.0), 16);
-        assert_eq!(tray_target_size(1.25), 20);
-        assert_eq!(tray_target_size(1.5), 24);
-        assert_eq!(tray_target_size(2.0), 32);
-        assert_eq!(tray_target_size(3.0), 48);
+    fn desktop_log_filter_keeps_third_party_crates_at_warn() {
+        let directives: Vec<&str> = DESKTOP_LOG_FILTER.split(',').collect();
+        assert_eq!(directives[0], "warn");
+        assert!(DESKTOP_LOG_FILTER.contains("OxyTune=info"));
+        assert!(!DESKTOP_LOG_FILTER.contains("rspotify"));
+        for directive in directives {
+            let Some((target, level)) = directive.split_once('=') else {
+                assert_eq!(directive, "warn");
+                continue;
+            };
+            assert!(
+                matches!(
+                    target,
+                    "oxytune_core" | "oxytune_app" | "OxyTune" | "oxytune"
+                ),
+                "unexpected target {target}"
+            );
+            assert_eq!(level, "info");
+        }
     }
 
     #[test]
-    fn embedded_tray_icons_are_complete_rgba_bitmaps() {
-        for on_light_taskbar in [false, true] {
-            for size in TRAY_SIZES {
-                assert_eq!(
-                    tray_rgba(on_light_taskbar, size).len(),
-                    (size * size * 4) as usize,
-                    "tray bitmap {size}px (light taskbar: {on_light_taskbar})"
-                );
-            }
-        }
+    fn solid_material_has_no_window_effect() {
+        assert!(window_effects("solid").is_none());
+        assert!(window_effects("mica").is_some());
+        assert!(window_effects("acrylic").is_some());
     }
 }
