@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import hashlib
 import json
 import os
 import platform
@@ -23,23 +22,20 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 import zipfile
+import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
 DASHBOARD_URL = "https://developer.spotify.com/dashboard"
 SOLOIST_KEY_URL = "https://developer.spotify.com/dashboard/soloist"
+# Spotify replaces these archives in place, publishes no checksums or versioned
+# URLs, and expires each build after 90 days, so a pinned hash cannot work here.
 SOLOIST_DOWNLOAD_BASE = "https://soloist-builds.spotifycdn.com"
-SOLOIST_SHA256 = {
-    "soloist_release_windows_x86_64.zip": "3573ca3c398f706994cf0883d5a1af846553f1831f26c54c5162b06949e9c9ce",
-    "soloist_release_osx_arm64.tar.gz": "a0c3234af1530757a5b6d8436fb13888d232a7bf9f3187cca8b19a21dc681d6d",
-    "soloist_release_x86_64.tar.gz": "c1fdaab68f5b0fabb3f6fcbc4c74fa835f4dbfa86fe1ce01077e9f39889a3162",
-    "soloist_release_arm64.tar.gz": "bacd291d2cbc4d412d2fbcafa713d7a5ea07024d495ff8a9beb90477b31b9fab",
-    "soloist_release_arm32.tar.gz": "dce42a44de654226eca6e7fab25db7f62d419d8183fa8615cbf164ad6fbe25c8",
-}
 VS_BUILD_TOOLS_URL = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
 WEBVIEW2_BOOTSTRAPPER_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 MIN_RUST_VERSION = (1, 85)
@@ -143,37 +139,32 @@ def open_url(url: str) -> None:
         detail(f"Could not open the browser automatically: {error}")
 
 
-def download_file(url: str, destination: Path) -> None:
+class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only when it stays on the same HTTPS server."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(newurl)
+        if (new.scheme, new.netloc) != (old.scheme, old.netloc):
+            raise InstallerError(f"Refusing a redirect from {old.netloc} to another server: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_file(url: str, destination: Path, same_origin: bool = False) -> None:
     if not url.startswith("https://"):
         raise InstallerError(f"Refusing a non-HTTPS download: {url}")
     detail(f"Downloading {url}")
     request = urllib.request.Request(url, headers={"User-Agent": "OxyTune-installer"})
+    opener = urllib.request.build_opener(*([SameOriginRedirects] if same_origin else []))
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with opener.open(request, timeout=120) as response:
+            expected = response.headers.get("Content-Length")
             with destination.open("wb") as target:
                 shutil.copyfileobj(response, target, length=1024 * 1024)
     except (urllib.error.URLError, OSError) as error:
         raise InstallerError(f"Could not download {url}: {error}") from error
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def verify_soloist_archive(asset: str, archive: Path) -> None:
-    expected = SOLOIST_SHA256.get(asset)
-    if not expected:
-        raise InstallerError(f"No pinned SHA-256 is recorded for {asset}.")
-    actual = sha256_file(archive)
-    if actual != expected:
-        archive.unlink(missing_ok=True)
-        raise InstallerError(
-            f"The downloaded Soloist archive {asset} did not match the pinned SHA-256."
-        )
+    if expected is not None and destination.stat().st_size != int(expected):
+        raise InstallerError(f"The download of {url} was incomplete. Run the setup again.")
 
 
 def safe_extract_zip(archive: Path, destination: Path) -> None:
@@ -604,15 +595,17 @@ def download_soloist(asset: str) -> Path:
     workspace = Path(tempfile.mkdtemp(prefix="oxytune-soloist-"))
     try:
         archive = workspace / asset
-        download_file(f"{SOLOIST_DOWNLOAD_BASE}/{asset}", archive)
-        verify_soloist_archive(asset, archive)
+        download_file(f"{SOLOIST_DOWNLOAD_BASE}/{asset}", archive, same_origin=True)
         detail("Extracting Spotify Soloist")
-        if zipfile.is_zipfile(archive):
-            safe_extract_zip(archive, workspace)
-        elif tarfile.is_tarfile(archive):
-            safe_extract_tar(archive, workspace)
-        else:
-            raise InstallerError(f"The downloaded file is not a supported archive: {asset}")
+        try:
+            if zipfile.is_zipfile(archive):
+                safe_extract_zip(archive, workspace)
+            elif tarfile.is_tarfile(archive):
+                safe_extract_tar(archive, workspace)
+            else:
+                raise InstallerError(f"The downloaded file is not a supported archive: {asset}")
+        except (tarfile.TarError, zipfile.BadZipFile, zlib.error, EOFError, OSError) as error:
+            raise InstallerError(f"Could not extract {asset}: {error}") from error
 
         candidates = [
             path
@@ -621,16 +614,22 @@ def download_soloist(asset: str) -> Path:
         ]
         if not candidates:
             raise InstallerError(f"Could not find {executable_name} inside {asset}.")
-        shutil.copy2(candidates[0], target)
-        if not IS_WINDOWS:
-            target.chmod(0o755)
+        # Try the new program before it replaces one that works.
+        candidate = target_dir / f"new-{executable_name}"
+        try:
+            shutil.copy2(candidates[0], candidate)
+            if not IS_WINDOWS:
+                candidate.chmod(0o755)
+            version = run_quiet([str(candidate), "--version"])
+            if version is None or version.returncode != 0:
+                output = (version.stderr or version.stdout).strip() if version else "no output"
+                raise InstallerError(f"The downloaded Soloist could not be started: {output}")
+            os.replace(candidate, target)
+        finally:
+            candidate.unlink(missing_ok=True)
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 
-    version = run_quiet([str(target), "--version"])
-    if version is None or version.returncode != 0:
-        output = (version.stderr or version.stdout).strip() if version else "no output"
-        raise InstallerError(f"Soloist was installed but could not be started: {output}")
     first_line = next((line for line in version.stdout.splitlines() if line.strip()), "version unknown")
     detail(f"Soloist installed at {target}")
     detail(first_line.strip())

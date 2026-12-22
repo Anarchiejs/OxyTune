@@ -38,17 +38,9 @@ function ConvertTo-PlainText([Security.SecureString]$SecureValue) {
     }
 }
 
-$SoloistSha256 = "3573ca3c398f706994cf0883d5a1af846553f1831f26c54c5162b06949e9c9ce"
-
-function Assert-SoloistArchive([string]$Archive) {
-    $actual = (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $SoloistSha256) {
-        throw "The Soloist archive did not match the pinned SHA-256."
-    }
-}
-
+# Spotify replaces the archive in place and publishes no checksums, so there is
+# no hash to pin. It comes over HTTPS from Spotify's server, without redirects.
 function Expand-SoloistArchive([string]$Archive, [string]$Destination) {
-    Assert-SoloistArchive $Archive
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::OpenRead($Archive)
@@ -63,7 +55,9 @@ function Expand-SoloistArchive([string]$Archive, [string]$Destination) {
     } finally {
         $zip.Dispose()
     }
-    Expand-Archive -LiteralPath $Archive -DestinationPath $Destination -Force -ErrorAction Stop
+    # Not Expand-Archive: Windows PowerShell can load PowerShell 7's incompatible
+    # copy of that module.
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($Archive, $Destination)
 }
 
 function Ensure-Soloist([string]$PreferredPath) {
@@ -71,7 +65,7 @@ function Ensure-Soloist([string]$PreferredPath) {
 
     $bundledArchive = Join-Path (Split-Path -Parent $PreferredPath) "soloist.zip"
     if (Test-Path -LiteralPath $bundledArchive) {
-        Write-Step "Verifying Spotify Soloist"
+        Write-Step "Extracting Spotify Soloist"
         $expanded = Join-Path $env:TEMP ("oxytune-soloist-" + [guid]::NewGuid().ToString("N"))
         try {
             Expand-SoloistArchive $bundledArchive $expanded
@@ -95,7 +89,7 @@ function Ensure-Soloist([string]$PreferredPath) {
     $expanded = Join-Path $workspace "expanded"
     New-Item -ItemType Directory -Force -Path $workspace | Out-Null
     try {
-        Invoke-WebRequest -Uri "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip" -OutFile $archive -UseBasicParsing -ErrorAction Stop
+        Invoke-WebRequest -Uri "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip" -OutFile $archive -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
         Expand-SoloistArchive $archive $expanded
         $binary = Get-ChildItem -LiteralPath $expanded -Recurse -Filter "soloist.exe" | Select-Object -First 1
         if ($null -eq $binary) { throw "The downloaded Soloist archive did not contain soloist.exe." }
@@ -307,6 +301,9 @@ try {
 } catch {
     Write-Host ""
     Write-Host "Setup failed: $($_.Exception.Message)" -ForegroundColor Red
+    # Setup runs this mode hidden, where a prompt would freeze it. The guided
+    # setup that follows downloads Soloist again and shows any error.
+    if ($ExtractSoloistOnly) { exit 1 }
     Read-Host "Press Enter to close this window" | Out-Null
     exit 1
 }
