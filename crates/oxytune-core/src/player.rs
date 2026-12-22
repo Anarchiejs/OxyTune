@@ -38,6 +38,13 @@ pub enum StartResult {
     Unavailable,
 }
 
+/// How the user replaces an expired Soloist, as part of a sentence.
+#[cfg(windows)]
+const SOLOIST_RENEWAL_STEP: &str = "open \"Renew Spotify Soloist\" from the Start menu (or run `python install.py --renew-soloist` in a source checkout)";
+#[cfg(not(windows))]
+const SOLOIST_RENEWAL_STEP: &str =
+    "run `python3 install.py --renew-soloist` in the OxyTune source folder";
+
 /// Errors from the playback layer.
 #[derive(Debug, Error)]
 pub enum PlayerError {
@@ -53,6 +60,9 @@ pub enum PlayerError {
     /// Soloist is running but has no paired Spotify Connect session.
     #[error("Spotify Soloist is not logged in to Spotify Connect. Open a Spotify app on this network, select the '{device}' device, start playback once to pair it, then try again.")]
     SoloistNotLoggedIn { device: String },
+    /// The Soloist build is older than 90 days and refuses to run (exit code 10).
+    #[error("Spotify Soloist has expired. Spotify makes each build stop working after 90 days. To renew it, {SOLOIST_RENEWAL_STEP}, then try again. Your Spotify setup is kept.")]
+    SoloistExpired,
     /// The Soloist process exited while playback was active.
     #[error("Spotify Soloist exited unexpectedly. {0}")]
     SoloistExited(String),

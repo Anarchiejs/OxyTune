@@ -26,7 +26,7 @@ use tokio::{
 
 use crate::{
     auth::Authenticator,
-    player::sync_error_stops_polling,
+    player::{sync_error_stops_polling, PlayerError},
     playlist::{load_track, PlaylistError, PlaylistTrack},
     queue::{QueueSyncReport, QueuedTrack, ShuffledQueue},
     soloist::{
@@ -715,6 +715,14 @@ async fn engine_actor(
     }
 }
 
+/// The expiry message is complete on its own; other errors need the context.
+fn soloist_start_message(error: PlayerError) -> String {
+    match error {
+        PlayerError::SoloistExpired => error.to_string(),
+        _ => format!("Could not start Spotify Soloist: {error}"),
+    }
+}
+
 enum RetryWait {
     Retry,
     Reconfigure(Box<EngineInit>),
@@ -796,7 +804,7 @@ enum SessionExit {
 
 enum RunWake {
     Command(Option<EngineCommand>),
-    Event(Result<SoloistEvent, crate::player::PlayerError>),
+    Event(Result<SoloistEvent, PlayerError>),
     Timer,
     SleepTimer,
     Lookahead,
@@ -913,7 +921,7 @@ impl ConnectedEngine {
                 Some(backend) => backend,
                 None => SoloistBackend::connect(soloist_config)
                     .await
-                    .map_err(|error| format!("Could not start Spotify Soloist: {error}"))?,
+                    .map_err(soloist_start_message)?,
             };
             let requested = match backend.request_state().await {
                 Ok(()) => backend.request_queue().await,
@@ -1220,6 +1228,9 @@ impl ConnectedEngine {
                     if let Err(message) = self.handle_event(event).await {
                         return SessionExit::Fatal(message);
                     }
+                }
+                RunWake::Event(Err(error @ PlayerError::SoloistExpired)) => {
+                    return SessionExit::Fatal(error.to_string());
                 }
                 RunWake::Event(Err(error)) => {
                     return SessionExit::Fatal(format!(

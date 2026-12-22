@@ -79,3 +79,6 @@ GEMINI.md
 .opencode/
 .agents/
 .github/copilot-instructions.md
+
+# Python
+__pycache__/

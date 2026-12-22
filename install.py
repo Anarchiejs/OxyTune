@@ -38,6 +38,7 @@ SOLOIST_KEY_URL = "https://developer.spotify.com/dashboard/soloist"
 SOLOIST_DOWNLOAD_BASE = "https://soloist-builds.spotifycdn.com"
 VS_BUILD_TOOLS_URL = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
 WEBVIEW2_BOOTSTRAPPER_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+SOLOIST_LIFETIME_SECS = 90 * 24 * 60 * 60
 MIN_RUST_VERSION = (1, 85)
 
 SYSTEM = platform.system()
@@ -586,12 +587,37 @@ def ensure_system_dependencies() -> None:
         raise InstallerError(f"Unsupported operating system: {SYSTEM}.")
 
 
-def download_soloist(asset: str) -> Path:
+def soloist_expired(version_output: str, now: float) -> bool:
+    """Tell from `soloist --version` whether a build is too old to run.
+
+    An expired build still answers `--version` with exit code 0. When Spotify
+    changes the format, the age is unknown and the build is not rejected.
+    """
+    match = re.search(r"\bbuild (\d{9,11})\b", version_output)
+    return match is not None and now >= int(match.group(1)) + SOLOIST_LIFETIME_SECS
+
+
+def configured_soloist() -> Path | None:
+    """The existing Soloist executable named in OxyTune's settings, if any."""
+    try:
+        settings = json.loads((config_dir() / "settings.json").read_text(encoding="utf-8-sig"))
+        path = Path(settings["soloistBin"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    is_soloist = path.name.lower() in {"soloist", "soloist.exe"}
+    return path if is_soloist and path.is_absolute() and path.is_file() else None
+
+
+def download_soloist(asset: str, target: Path | None = None) -> Path:
     info("Downloading Spotify Soloist")
-    target_dir = soloist_install_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
     executable_name = "soloist.exe" if IS_WINDOWS else "soloist"
-    target = target_dir / executable_name
+    if target is None:
+        target = soloist_install_dir() / executable_name
+    target_dir = target.parent
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise InstallerError(f"Could not create {target_dir}: {error}") from error
     workspace = Path(tempfile.mkdtemp(prefix="oxytune-soloist-"))
     try:
         archive = workspace / asset
@@ -624,7 +650,13 @@ def download_soloist(asset: str) -> Path:
             if version is None or version.returncode != 0:
                 output = (version.stderr or version.stdout).strip() if version else "no output"
                 raise InstallerError(f"The downloaded Soloist could not be started: {output}")
+            if soloist_expired(version.stdout, time.time()):
+                raise InstallerError("Spotify's current Soloist download has already expired. Try again later.")
             os.replace(candidate, target)
+        except OSError as error:
+            raise InstallerError(
+                f"Could not replace {target}: {error}. Quit OxyTune from the tray and try again."
+            ) from error
         finally:
             candidate.unlink(missing_ok=True)
     finally:
@@ -869,11 +901,26 @@ def install() -> None:
     print("The OxyTune window should now be open. Future launches can use the executable directly.")
 
 
+def renew_soloist() -> None:
+    """Replace Soloist only. The API key, pairing, and settings are kept."""
+    download_soloist(soloist_asset(), configured_soloist())
+    print("\nSpotify Soloist was renewed.")
+    print("If OxyTune shows an error, press Retry. Otherwise restart OxyTune to use the new build.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Install and configure OxyTune.")
-    parser.parse_args()
+    parser.add_argument(
+        "--renew-soloist",
+        action="store_true",
+        help="download the current Spotify Soloist and replace the installed one, without the rest of the setup",
+    )
+    arguments = parser.parse_args()
     try:
-        install()
+        if arguments.renew_soloist:
+            renew_soloist()
+        else:
+            install()
     except InstallerError as error:
         print(f"\nError: {error}", file=sys.stderr)
         return 1

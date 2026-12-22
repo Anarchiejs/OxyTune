@@ -67,6 +67,7 @@ Source: "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zi
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autoprograms}\{#MyAppName}\OxyTune Setup"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\finish-setup.ps1"" -AppDir ""{app}"""; WorkingDir: "{app}"; Comment: "Run the Spotify and Soloist setup again"
+Name: "{autoprograms}\{#MyAppName}\Renew Spotify Soloist"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\finish-setup.ps1"" -AppDir ""{app}"" -RenewSoloist"; WorkingDir: "{app}"; Comment: "Download the current Spotify Soloist; each build expires after 90 days"
 Name: "{autoprograms}\{#MyAppName}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 

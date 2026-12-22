@@ -96,7 +96,7 @@ OxyTune uses four Personal Web API operations: `GET /playlists/{playlist_id}/ite
 
 ### Install and configure Spotify Soloist
 
-OxyTune does not redistribute Soloist. Download it from the official [Spotify Soloist documentation](https://developer.spotify.com/personal/documentation/soloist) or the [downloads and updates page](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates). OxyTune was tested with Soloist `2.0.0.39`. Spotify Soloist builds expire after 90 days; an expired build exits with code 10 and must be replaced from the official download page.
+OxyTune does not redistribute Soloist. Download it from the official [Spotify Soloist documentation](https://developer.spotify.com/personal/documentation/soloist) or the [downloads and updates page](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates). OxyTune was tested with Soloist `2.0.0.39`. Each Soloist build stops working 90 days after its build date; see [Renew Spotify Soloist](#renew-spotify-soloist).
 
 1. Extract the Windows x86_64 archive, for example to `%LOCALAPPDATA%\OxyTune\soloist\soloist.exe`, and check it:
 
@@ -125,6 +125,15 @@ OxyTune does not redistribute Soloist. Download it from the official [Spotify So
    ```
 
 5. Pair Soloist once. Run `cargo run --release --locked -- pair` while the Spotify app is running on the same local network. OxyTune starts Soloist and waits up to five minutes. In Spotify's device picker select **OxyTune** and start playback once. Soloist stores the paired session in `%APPDATA%\OxyTune\soloist-data` and restores it automatically on later starts. Pairing is per Soloist data directory.
+
+### Renew Spotify Soloist
+
+Spotify makes each Soloist build stop working 90 days after its build date. An expired build exits with code 10, and OxyTune then says that Soloist has expired. Renewing replaces only the Soloist program. Your API key, pairing, sign-in, and settings are kept.
+
+- **Installed copy (Windows):** open **Renew Spotify Soloist** from the OxyTune folder in the Start menu. Running a newer OxyTune Setup over the existing installation also installs the current Soloist.
+- **Source checkout:** run `python install.py --renew-soloist` (`python3` on macOS and Linux).
+
+Then press **Retry** in OxyTune, or restart it. Both ways download the current build from Spotify's server, only when you run them, and replace the Soloist executable named in OxyTune's settings. The old program stays in place if the new one does not start or has itself expired. The Windows Setup and Start menu command also require a valid Authenticode signature from Spotify AB. If OxyTune was installed for all users, run the newer Setup instead, because the Start menu command cannot write to the installation folder.
 
 ## Quick start with the CLI
 
@@ -368,9 +377,10 @@ Run the test suite, lint check, and formatting check from the repository root:
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
+python -m unittest discover -s tests
 ```
 
-The tests use local mock HTTP servers, synthetic fixtures, paused Tokio time, and a fake playback backend. They need no Spotify account. Coverage includes PKCE login callbacks, token refresh and rate-limit handling, paginated playlist loading, playlist picker data, shuffle and ordered queues, navigation history, playlist sync merging, the playback runtime, Soloist event parsing, sleep timers, desktop settings, window-material normalization, tray view/tooltip helpers, taskbar glyph/progress helpers, and cover-cache behavior.
+The tests use local mock HTTP servers, synthetic fixtures, paused Tokio time, and a fake playback backend. They need no Spotify account. Coverage includes PKCE login callbacks, token refresh and rate-limit handling, paginated playlist loading, playlist picker data, shuffle and ordered queues, navigation history, playlist sync merging, the playback runtime, Soloist event parsing, expired Soloist builds, Soloist renewal with `install.py`, sleep timers, desktop settings, window-material normalization, tray view/tooltip helpers, taskbar glyph/progress helpers, and cover-cache behavior.
 
 Manual checks on Windows 11 with a real Spotify account and Soloist `2.0.0.39` have covered login, playlist loading, two-track playback with snapshot polling, the desktop controls, tray reopening, window close with continued playback, cover caching, Settings persistence, global-shortcut and media-control registration, notifications, launch at login, playlist selection, shuffle switching, Up next, search, sleep timers, and the open-window option. Hardware media-key presses, physical global-shortcut presses, tray menu clicks, taskbar thumbnail button clicks, and notification toast appearance still need a manual check on the target machine.
 
@@ -384,7 +394,7 @@ The release profile keeps `lto = true`, `opt-level = "s"`, `strip = true`, `pani
 
 ### Soloist executable not found or expired
 
-Set `OXYTUNE_SOLOIST_BIN` to the extracted official `soloist.exe`, or pass `--soloist-bin <PATH>`. The executable must be extracted from the archive, not the ZIP itself. Builds expire after 90 days; exit code 10 means the build must be replaced from Spotify's official download page.
+Set `OXYTUNE_SOLOIST_BIN` to the extracted official `soloist.exe`, or pass `--soloist-bin <PATH>`. The executable must be extracted from the archive, not the ZIP itself. If OxyTune says that Soloist has expired, or Soloist exits with code 10, follow [Renew Spotify Soloist](#renew-spotify-soloist).
 
 ### Soloist is not logged in or pairing is needed
 
@@ -422,7 +432,7 @@ A console window should not appear. If it does, make sure you launched the curre
 
 ## Limitations
 
-- **Soloist is external and expires:** update it from Spotify's official download page; do not redistribute the binary in this repository.
+- **Soloist is external and expires:** [renew it](#renew-spotify-soloist) at least every 90 days; do not redistribute the binary in this repository.
 - **Playlist selection:** you can switch playlists in Settings. Changing the playlist reloads it without restarting Soloist and keeps playing if music was playing. Playlist metadata is kept only in memory.
 - **Immediate-queue behavior:** OxyTune queues its next track in Spotify's shared queue only about 15 seconds before the current track ends, and never behind tracks queued from another app. Soloist cannot remove a queued entry: if you skip during those last seconds, the leftover entry is recognized later and either played as the next playlist track or replaced at the boundary (a very short transitional start can occur). The same applies to entries left in the queue when you switch playlists: each one is replaced by the new playlist's next track when Spotify reaches it.
 - **Tracks from other Spotify apps:** when Soloist does not report a followed track's artists or duration, OxyTune looks them up once with the Web API `get-track` operation and keeps them only in memory.

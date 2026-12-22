@@ -38,6 +38,8 @@ const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Soloist's own default is unlimited, so the cache grew for as long as
 /// music played; Spotify content is cached only as far as playback needs.
 const SOLOIST_CACHE_SIZE_MB: u32 = 256;
+/// Exit code of a Soloist build that is past its 90-day lifetime.
+const EXPIRED_EXIT_CODE: i32 = 10;
 
 /// Paths and limits for supervising the official Spotify Soloist daemon.
 #[derive(Debug, Clone)]
@@ -512,6 +514,9 @@ impl SoloistBackend {
             if let Some(status) = child.try_wait().map_err(|error| {
                 PlayerError::SoloistStart(format!("could not query Soloist status: {error}"))
             })? {
+                if status.code() == Some(EXPIRED_EXIT_CODE) {
+                    return Err(PlayerError::SoloistExpired);
+                }
                 return Err(PlayerError::SoloistStart(format!(
                     "Soloist exited with {status} before opening its WebSocket API. Check that its API key is stored with `soloist setup-api-key --data-dir {}`, that no other Soloist instance uses that directory, and inspect {}.",
                     config.data_dir.display(),
@@ -565,6 +570,7 @@ impl SoloistBackend {
         // another Spotify device (a phone) is active, those commands would act
         // on that device's playback. Explicit playback activates Soloist first.
         if let Err(error) = backend.wait_for_auth().await {
+            let error = backend.explain_exit(error).await;
             backend.shutdown().await;
             return Err(error);
         }
@@ -584,6 +590,23 @@ impl SoloistBackend {
         match timeout(Duration::from_secs(5), self._child.wait()).await {
             Ok(_) => {}
             Err(_) => tracing::warn!("Spotify Soloist did not exit within five seconds"),
+        }
+    }
+
+    /// Replaces a lost-connection error when Soloist stopped because its build
+    /// expired. The socket closes slightly before the process has exited.
+    async fn explain_exit(&mut self, error: PlayerError) -> PlayerError {
+        if !matches!(
+            error,
+            PlayerError::SoloistExited(_) | PlayerError::SoloistApi(_)
+        ) {
+            return error;
+        }
+        match timeout(Duration::from_millis(500), self._child.wait()).await {
+            Ok(Ok(status)) if status.code() == Some(EXPIRED_EXIT_CODE) => {
+                PlayerError::SoloistExpired
+            }
+            _ => error,
         }
     }
 
@@ -723,8 +746,10 @@ impl SoloistBackend {
 
     /// Waits for and parses the next Soloist WebSocket event.
     pub async fn next_event(&mut self) -> AsyncResult<SoloistEvent> {
-        let event = read_event(&mut self.socket, &self.log_path).await?;
-        Ok(parse_event(&event))
+        match read_event(&mut self.socket, &self.log_path).await {
+            Ok(event) => Ok(parse_event(&event)),
+            Err(error) => Err(self.explain_exit(error).await),
+        }
     }
 
     /// Starts a specific track URI (replacing Soloist's current context/queue).
@@ -953,7 +978,10 @@ impl PlaybackBackend for SoloistBackend {
     }
 
     async fn wait_for_track_end(&mut self) -> Result<PlaybackOutcome, PlayerError> {
-        SoloistBackend::wait_for_track_end(self).await
+        match SoloistBackend::wait_for_track_end(self).await {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => Err(self.explain_exit(error).await),
+        }
     }
 
     async fn pause_playback(&mut self) -> Result<(), PlayerError> {
@@ -1310,5 +1338,67 @@ mod tests {
         assert!(!base.same_process(&moved));
         let renamed = SoloistConfig::new("other\\soloist.exe", "data", "cache");
         assert!(!base.same_process(&renamed));
+    }
+
+    /// A stand-in for Soloist: a shell script that runs `body`.
+    #[cfg(unix)]
+    fn fake_soloist(root: &Path, body: &str) -> SoloistConfig {
+        use std::os::unix::fs::PermissionsExt;
+
+        let executable = root.join("soloist");
+        fs::write(&executable, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        SoloistConfig::new(executable, root.join("data"), root.join("cache"))
+    }
+
+    // One test, run in sequence: writing a script while another test starts a
+    // process can fail with "text file busy".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_code_10_is_reported_as_an_expired_build() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let error = SoloistBackend::connect(fake_soloist(temp.path(), "exit 10"))
+            .await
+            .err()
+            .expect("an expired build cannot connect");
+        assert!(matches!(error, PlayerError::SoloistExpired), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("expired"), "{message}");
+        assert!(message.contains("--renew-soloist"), "{message}");
+
+        let error = SoloistBackend::connect(fake_soloist(temp.path(), "exit 1"))
+            .await
+            .err()
+            .expect("a failing build cannot connect");
+        assert!(matches!(error, PlayerError::SoloistStart(_)), "{error}");
+
+        // A build that expires while it is running closes its WebSocket.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = fake_soloist(
+            temp.path(),
+            &format!(
+                "printf 127.0.0.1 > '{data}/ws.addr'\nprintf {port} > '{data}/ws.port'\nwhile [ ! -e '{data}/stop' ]; do sleep 0.02; done\nexit 10",
+                data = temp.path().join("data").display()
+            ),
+        );
+        let stop = config.data_dir.join("stop");
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let auth = json!({"type": "auth_state", "logged_in": true, "is_active": false});
+            socket
+                .send(Message::Text(auth.to_string().into()))
+                .await
+                .unwrap();
+            socket
+        };
+        let (backend, socket) = tokio::join!(SoloistBackend::connect(config), server);
+        let mut backend = backend.unwrap();
+        drop(socket);
+        fs::write(stop, "").unwrap();
+        let error = backend.next_event().await.unwrap_err();
+        assert!(matches!(error, PlayerError::SoloistExpired), "{error}");
     }
 }

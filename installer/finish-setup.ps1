@@ -1,6 +1,7 @@
 param(
     [string]$AppDir = $PSScriptRoot,
-    [switch]$ExtractSoloistOnly
+    [switch]$ExtractSoloistOnly,
+    [switch]$RenewSoloist
 )
 
 $ErrorActionPreference = "Continue"
@@ -60,45 +61,118 @@ function Expand-SoloistArchive([string]$Archive, [string]$Destination) {
     [System.IO.Compression.ZipFile]::ExtractToDirectory($Archive, $Destination)
 }
 
-function Ensure-Soloist([string]$PreferredPath) {
-    if (Test-Path -LiteralPath $PreferredPath) { return $PreferredPath }
+# Throws unless the program is signed by Spotify, starts, and has not expired.
+function Assert-SoloistUsable([string]$Path) {
+    # By full path: Windows PowerShell can load PowerShell 7's incompatible copy.
+    Import-Module (Join-Path $PSHOME "Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1") -ErrorAction Stop
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+    if ($signature.Status -ne "Valid") {
+        throw "The new Soloist has no valid signature ($($signature.Status))."
+    }
+    if ($signature.SignerCertificate.Subject -notmatch '(^|, )O=Spotify AB(,|$)') {
+        throw "The new Soloist is not signed by Spotify ($($signature.SignerCertificate.Subject))."
+    }
 
+    $version = & $Path --version | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "The new Soloist could not be started (exit code $LASTEXITCODE)." }
+    # An expired build still answers --version with exit code 0, so check its age.
+    if ($version -match '\bbuild (\d{9,11})\b') {
+        $age = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$Matches[1]
+        if ($age -ge 90 * 24 * 60 * 60) {
+            throw "Spotify's current Soloist download has already expired. Try again later."
+        }
+    }
+    Write-Host $version.Trim()
+}
+
+# Replaces $Target only after the new program passed every check.
+function Install-SoloistBinary([string]$Source, [string]$Target) {
+    $folder = Split-Path -Parent $Target
+    $candidate = Join-Path $folder "new-soloist.exe"
+    $previous = Join-Path $folder "old-soloist.exe"
+    New-Item -ItemType Directory -Force -Path $folder -ErrorAction Stop | Out-Null
+    try {
+        Copy-Item -LiteralPath $Source -Destination $candidate -Force -ErrorAction Stop
+        Assert-SoloistUsable $candidate
+        $replacing = Test-Path -LiteralPath $Target
+        if ($replacing) {
+            # Windows can rename a running program but not overwrite it.
+            Remove-Item -LiteralPath $previous -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath $Target -Destination $previous -ErrorAction Stop
+        }
+        try {
+            Move-Item -LiteralPath $candidate -Destination $Target -ErrorAction Stop
+        } catch {
+            if ($replacing) { Move-Item -LiteralPath $previous -Destination $Target }
+            throw
+        }
+        # Fails while the old program still runs; the next renewal removes it.
+        Remove-Item -LiteralPath $previous -Force -ErrorAction SilentlyContinue
+    } finally {
+        Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Install-SoloistArchive([string]$Archive, [string[]]$Targets) {
+    $expanded = Join-Path $env:TEMP ("oxytune-soloist-" + [guid]::NewGuid().ToString("N"))
+    try {
+        Expand-SoloistArchive $Archive $expanded
+        $binary = Get-ChildItem -LiteralPath $expanded -Recurse -Filter "soloist.exe" | Select-Object -First 1
+        if ($null -eq $binary) { throw "The Soloist archive did not contain soloist.exe." }
+        foreach ($target in $Targets) { Install-SoloistBinary $binary.FullName $target }
+    } finally {
+        Remove-Item -LiteralPath $expanded -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Install-DownloadedSoloist([string[]]$Targets) {
+    Write-Step "Downloading Spotify Soloist"
+    $archive = Join-Path $env:TEMP ("oxytune-soloist-" + [guid]::NewGuid().ToString("N") + ".zip")
+    try {
+        Invoke-WebRequest -Uri "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip" -OutFile $archive -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+        Install-SoloistArchive $archive $Targets
+    } finally {
+        Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# The existing Soloist executable named in OxyTune's settings, or $null.
+function Get-ConfiguredSoloist {
+    $configDir = if ($env:OXYTUNE_CONFIG_DIR) { $env:OXYTUNE_CONFIG_DIR } else { Join-Path $env:APPDATA "OxyTune" }
+    try {
+        $path = (Get-Content -LiteralPath (Join-Path $configDir "settings.json") -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json).soloistBin
+        if ($path -and (Split-Path -Leaf $path) -eq "soloist.exe" -and (Test-Path -LiteralPath $path)) { return $path }
+    } catch {
+        # Without readable settings only the default location is known.
+    }
+    return $null
+}
+
+function Ensure-Soloist([string]$PreferredPath) {
+    $fallback = Join-Path $env:LOCALAPPDATA "OxyTune\soloist\soloist.exe"
+
+    # Setup places a fresh archive here on every installation, also over an
+    # existing one. A Soloist that already works stays when the new one fails.
     $bundledArchive = Join-Path (Split-Path -Parent $PreferredPath) "soloist.zip"
     if (Test-Path -LiteralPath $bundledArchive) {
-        Write-Step "Extracting Spotify Soloist"
-        $expanded = Join-Path $env:TEMP ("oxytune-soloist-" + [guid]::NewGuid().ToString("N"))
+        Write-Step "Installing Spotify Soloist"
+        $targets = @($PreferredPath)
+        if ((Get-ConfiguredSoloist) -eq $fallback) { $targets += $fallback }
         try {
-            Expand-SoloistArchive $bundledArchive $expanded
-            $binary = Get-ChildItem -LiteralPath $expanded -Recurse -Filter "soloist.exe" | Select-Object -First 1
-            if ($null -eq $binary) { throw "The Soloist archive did not contain soloist.exe." }
-            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $PreferredPath) -ErrorAction Stop | Out-Null
-            Copy-Item -LiteralPath $binary.FullName -Destination $PreferredPath -Force -ErrorAction Stop
-            return $PreferredPath
+            Install-SoloistArchive $bundledArchive $targets
+        } catch {
+            if (-not (Test-Path -LiteralPath $PreferredPath)) { throw }
+            Write-Host "The new Soloist was not installed: $($_.Exception.Message)"
+            Write-Host "The installed one was kept."
         } finally {
-            Remove-Item -LiteralPath $expanded -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $bundledArchive -Force -ErrorAction SilentlyContinue
         }
     }
 
-    $fallback = Join-Path $env:LOCALAPPDATA "OxyTune\soloist\soloist.exe"
+    if (Test-Path -LiteralPath $PreferredPath) { return $PreferredPath }
     if (Test-Path -LiteralPath $fallback) { return $fallback }
-
-    Write-Step "Downloading Spotify Soloist"
-    $workspace = Join-Path $env:TEMP ("oxytune-soloist-" + [guid]::NewGuid().ToString("N"))
-    $archive = Join-Path $workspace "soloist.zip"
-    $expanded = Join-Path $workspace "expanded"
-    New-Item -ItemType Directory -Force -Path $workspace | Out-Null
-    try {
-        Invoke-WebRequest -Uri "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip" -OutFile $archive -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
-        Expand-SoloistArchive $archive $expanded
-        $binary = Get-ChildItem -LiteralPath $expanded -Recurse -Filter "soloist.exe" | Select-Object -First 1
-        if ($null -eq $binary) { throw "The downloaded Soloist archive did not contain soloist.exe." }
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fallback) -ErrorAction Stop | Out-Null
-        Copy-Item -LiteralPath $binary.FullName -Destination $fallback -Force -ErrorAction Stop
-        return $fallback
-    } finally {
-        Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    Install-DownloadedSoloist @($fallback)
+    return $fallback
 }
 
 try {
@@ -109,6 +183,18 @@ try {
     if ($ExtractSoloistOnly) {
         $soloistExe = Join-Path $AppDir "soloist\soloist.exe"
         $null = Ensure-Soloist $soloistExe
+        exit 0
+    }
+
+    if ($RenewSoloist) {
+        $Host.UI.RawUI.WindowTitle = "Renew Spotify Soloist"
+        $configured = Get-ConfiguredSoloist
+        if (-not $configured) { $configured = Join-Path $AppDir "soloist\soloist.exe" }
+        Install-DownloadedSoloist @($configured)
+        Write-Host ""
+        Write-Host "Spotify Soloist was renewed. Your Spotify setup was kept."
+        Write-Host "If OxyTune shows an error, press Retry. Otherwise restart OxyTune to use the new build."
+        Read-Host "Press Enter to close this window" | Out-Null
         exit 0
     }
 
@@ -300,7 +386,8 @@ try {
     Read-Host "Press Enter to close this setup window" | Out-Null
 } catch {
     Write-Host ""
-    Write-Host "Setup failed: $($_.Exception.Message)" -ForegroundColor Red
+    $action = if ($RenewSoloist) { "Soloist was not renewed" } else { "Setup failed" }
+    Write-Host "${action}: $($_.Exception.Message)" -ForegroundColor Red
     # Setup runs this mode hidden, where a prompt would freeze it. The guided
     # setup that follows downloads Soloist again and shows any error.
     if ($ExtractSoloistOnly) { exit 1 }
