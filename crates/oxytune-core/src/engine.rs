@@ -30,8 +30,8 @@ use crate::{
     playlist::{load_track, PlaylistError, PlaylistTrack},
     queue::{QueueSyncReport, QueuedTrack, ShuffledQueue},
     soloist::{
-        PlaybackOptions, PlaybackPosition, QueueEntry, SoloistBackend, SoloistConfig, SoloistEvent,
-        SoloistItem,
+        expiry_warning, PlaybackOptions, PlaybackPosition, QueueEntry, SoloistBackend,
+        SoloistConfig, SoloistEvent, SoloistItem,
     },
     sync::{PlaylistChangeSource, PlaylistSync, PlaylistUpdate},
 };
@@ -184,9 +184,17 @@ pub struct PlayerState {
     /// Tracks waiting in Spotify's queue that another Spotify app added; they
     /// play before OxyTune's playlist resumes.
     pub spotify_queue: Vec<NowPlaying>,
+    /// When the running Soloist build stops working (Unix seconds), if known.
+    #[serde(default)]
+    pub soloist_expires_at_unix_secs: Option<u64>,
 }
 
 impl PlayerState {
+    /// The warning to show while the Soloist build is in its last days.
+    pub fn soloist_expiry_warning(&self) -> Option<String> {
+        expiry_warning(self.soloist_expires_at_unix_secs?, now_unix_ms() / 1000)
+    }
+
     fn starting() -> Self {
         Self {
             status: "starting".to_owned(),
@@ -207,6 +215,7 @@ impl PlayerState {
             sleep_timer: None,
             from_spotify: false,
             spotify_queue: Vec::new(),
+            soloist_expires_at_unix_secs: None,
         }
     }
 
@@ -993,6 +1002,7 @@ impl ConnectedEngine {
         state.cycle_length = current.cycle_len;
         state.sync_enabled = true;
         state.shuffle_enabled = queue.shuffle_enabled();
+        state.soloist_expires_at_unix_secs = backend.expires_at_unix_secs();
         state_tx.send_replace(state.clone());
 
         tracing::info!(

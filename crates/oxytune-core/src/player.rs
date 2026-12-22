@@ -38,11 +38,11 @@ pub enum StartResult {
     Unavailable,
 }
 
-/// How the user replaces an expired Soloist, as part of a sentence.
+/// How the user renews Soloist, as part of a sentence.
 #[cfg(windows)]
-const SOLOIST_RENEWAL_STEP: &str = "open \"Renew Spotify Soloist\" from the Start menu (or run `python install.py --renew-soloist` in a source checkout)";
+pub(crate) const SOLOIST_RENEWAL_STEP: &str = "open \"Renew Spotify Soloist\" from the Start menu (or run `python install.py --renew-soloist` in a source checkout)";
 #[cfg(not(windows))]
-const SOLOIST_RENEWAL_STEP: &str =
+pub(crate) const SOLOIST_RENEWAL_STEP: &str =
     "run `python3 install.py --renew-soloist` in the OxyTune source folder";
 
 /// Errors from the playback layer.

@@ -70,6 +70,12 @@ async fn retry_playback(engine: State<'_, EngineHandle>) -> Result<(), String> {
     engine.retry().await
 }
 
+/// The warning for the last days of the running Soloist build, if any.
+#[tauri::command]
+fn get_soloist_warning(engine: State<'_, EngineHandle>) -> Option<String> {
+    engine.snapshot().soloist_expiry_warning()
+}
+
 #[tauri::command]
 async fn get_cover(url: String, cache: State<'_, Arc<CoverCache>>) -> Result<String, String> {
     cache.data_url(&url).await
@@ -301,6 +307,7 @@ fn main() {
             set_volume,
             seek,
             retry_playback,
+            get_soloist_warning,
             get_cover,
             get_settings,
             complete_onboarding,
@@ -502,6 +509,7 @@ fn spawn_state_bridge(app: AppHandle, engine: EngineHandle) {
         let mut previous_track_uri: Option<String> = None;
         let mut pending_notification_uri: Option<String> = None;
         let mut thumb_playing: Option<bool> = None;
+        let mut expiry_notified = false;
         // Apply the initial snapshot too, so the tray is right before the
         // first change arrives.
         let mut first = true;
@@ -517,6 +525,26 @@ fn spawn_state_bridge(app: AppHandle, engine: EngineHandle) {
             if thumb_playing != Some(playing) {
                 thumb_playing = Some(playing);
                 taskbar::set_playing(&app, playing);
+            }
+
+            // Once per run, for the usual case of OxyTune playing from the tray.
+            // An open window shows the same warning itself.
+            if !expiry_notified {
+                if let Some(warning) = snapshot.soloist_expiry_warning() {
+                    expiry_notified = true;
+                    tracing::warn!("{warning}");
+                    if app.state::<SettingsState>().current().notifications_enabled {
+                        if let Err(error) = app
+                            .notification()
+                            .builder()
+                            .title("Renew Spotify Soloist")
+                            .body(warning)
+                            .show()
+                        {
+                            tracing::warn!(%error, "Could not show the Soloist expiry notification");
+                        }
+                    }
+                }
             }
 
             let current_track_uri = snapshot.track.as_ref().map(|track| track.uri.clone());

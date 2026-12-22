@@ -12,6 +12,7 @@
     "allow-set-volume",
     "allow-seek",
     "allow-retry-playback",
+    "allow-get-soloist-warning",
     "allow-get-cover",
     "allow-get-settings",
     "allow-complete-onboarding",

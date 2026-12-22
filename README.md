@@ -130,6 +130,8 @@ OxyTune does not redistribute Soloist. Download it from the official [Spotify So
 
 Spotify makes each Soloist build stop working 90 days after its build date. An expired build exits with code 10, and OxyTune then says that Soloist has expired. Renewing replaces only the Soloist program. Your API key, pairing, sign-in, and settings are kept.
 
+During the last seven days before the expiry, OxyTune shows a warning each time its window opens and one Windows notification per launch (when **Track notifications** is on). It never downloads Soloist by itself.
+
 - **Installed copy (Windows):** open **Renew Spotify Soloist** from the OxyTune folder in the Start menu. Running a newer OxyTune Setup over the existing installation also installs the current Soloist.
 - **Source checkout:** run `python install.py --renew-soloist` (`python3` on macOS and Linux).
 
@@ -380,7 +382,7 @@ cargo fmt --all -- --check
 python -m unittest discover -s tests
 ```
 
-The tests use local mock HTTP servers, synthetic fixtures, paused Tokio time, and a fake playback backend. They need no Spotify account. Coverage includes PKCE login callbacks, token refresh and rate-limit handling, paginated playlist loading, playlist picker data, shuffle and ordered queues, navigation history, playlist sync merging, the playback runtime, Soloist event parsing, expired Soloist builds, Soloist renewal with `install.py`, sleep timers, desktop settings, window-material normalization, tray view/tooltip helpers, taskbar glyph/progress helpers, and cover-cache behavior.
+The tests use local mock HTTP servers, synthetic fixtures, paused Tokio time, and a fake playback backend. They need no Spotify account. Coverage includes PKCE login callbacks, token refresh and rate-limit handling, paginated playlist loading, playlist picker data, shuffle and ordered queues, navigation history, playlist sync merging, the playback runtime, Soloist event parsing, expired Soloist builds and the warning before expiry, Soloist renewal with `install.py`, sleep timers, desktop settings, window-material normalization, tray view/tooltip helpers, taskbar glyph/progress helpers, and cover-cache behavior.
 
 Manual checks on Windows 11 with a real Spotify account and Soloist `2.0.0.39` have covered login, playlist loading, two-track playback with snapshot polling, the desktop controls, tray reopening, window close with continued playback, cover caching, Settings persistence, global-shortcut and media-control registration, notifications, launch at login, playlist selection, shuffle switching, Up next, search, sleep timers, and the open-window option. Hardware media-key presses, physical global-shortcut presses, tray menu clicks, taskbar thumbnail button clicks, and notification toast appearance still need a manual check on the target machine.
 

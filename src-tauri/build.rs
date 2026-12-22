@@ -8,6 +8,7 @@ fn main() {
             "set_volume",
             "seek",
             "retry_playback",
+            "get_soloist_warning",
             "get_cover",
             "get_settings",
             "complete_onboarding",

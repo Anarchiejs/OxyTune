@@ -926,11 +926,11 @@
 
   const TOAST_ICONS = { info: "info", success: "check", error: "alert" };
 
-  function showMessage(message, kind = "error") {
+  function showMessage(message, kind = "error", milliseconds = 0) {
     window.clearTimeout(actionTimer);
     window.clearTimeout(actionHideTimer);
     const tone = TOAST_ICONS[kind] ? kind : "info";
-    const duration = tone === "error" ? 5600 : 3400;
+    const duration = milliseconds || (tone === "error" ? 5600 : 3400);
     actionMessage.dataset.kind = tone;
     actionMessage.style.setProperty("--toast-ms", `${duration}ms`);
     setUseIcon(toastIcon, TOAST_ICONS[tone]);
@@ -2611,6 +2611,16 @@
 
   // State application ---------------------------------------------------------
 
+  // Once per window: the page is created again each time the window opens.
+  let soloistWarningChecked = false;
+
+  async function checkSoloistExpiry(next) {
+    if (soloistWarningChecked || !next.soloistExpiresAtUnixSecs) return;
+    soloistWarningChecked = true;
+    const warning = await invoke("get_soloist_warning").catch(() => null);
+    if (warning) showMessage(warning, "info", 12000);
+  }
+
   function applyState(next) {
     if (!next) return;
     const previousUri = state?.track?.uri || lastTrackUri;
@@ -2618,6 +2628,7 @@
       transitionDirection = resolveDirection(next.track.uri, previousUri, Boolean(next.fromSpotify));
     }
     state = next;
+    checkSoloistExpiry(next);
     renderOverlay(next);
     renderText(next);
     renderControls(next);

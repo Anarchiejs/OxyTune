@@ -7,6 +7,7 @@
 
 use std::{
     fs,
+    io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
     process::Stdio,
@@ -23,7 +24,7 @@ use tokio::{
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 use crate::{
-    player::{PlaybackBackend, PlaybackOutcome, PlayerError, StartResult},
+    player::{PlaybackBackend, PlaybackOutcome, PlayerError, StartResult, SOLOIST_RENEWAL_STEP},
     playlist::PlaylistTrack,
 };
 
@@ -40,6 +41,11 @@ const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(10);
 const SOLOIST_CACHE_SIZE_MB: u32 = 256;
 /// Exit code of a Soloist build that is past its 90-day lifetime.
 const EXPIRED_EXIT_CODE: i32 = 10;
+const DAY_SECS: u64 = 24 * 60 * 60;
+/// How long after its build date Soloist keeps working.
+const BUILD_LIFETIME_SECS: u64 = 90 * DAY_SECS;
+/// How long before the expiry OxyTune starts to warn.
+const EXPIRY_WARNING_SECS: u64 = 7 * DAY_SECS;
 
 /// Paths and limits for supervising the official Spotify Soloist daemon.
 #[derive(Debug, Clone)]
@@ -405,6 +411,7 @@ pub struct SoloistBackend {
     socket: SoloistSocket,
     config: SoloistConfig,
     log_path: PathBuf,
+    expires_at_unix_secs: Option<u64>,
     current_uri: Option<String>,
     expected_next_uri: Option<String>,
     next_ready: bool,
@@ -560,6 +567,7 @@ impl SoloistBackend {
             socket,
             config,
             log_path,
+            expires_at_unix_secs: None,
             current_uri: None,
             expected_next_uri: None,
             next_ready: false,
@@ -574,7 +582,13 @@ impl SoloistBackend {
             backend.shutdown().await;
             return Err(error);
         }
+        backend.expires_at_unix_secs = read_build_expiry(&backend.log_path);
         Ok(backend)
+    }
+
+    /// When this Soloist build stops working, if it logged its build date.
+    pub fn expires_at_unix_secs(&self) -> Option<u64> {
+        self.expires_at_unix_secs
     }
 
     /// The configuration this process was started with.
@@ -1044,6 +1058,40 @@ mod process_job {
     }
 }
 
+/// The warning to show while a build is in its last days, or `None`.
+pub fn expiry_warning(expires_at_unix_secs: u64, now_unix_secs: u64) -> Option<String> {
+    let left = expires_at_unix_secs.checked_sub(now_unix_secs)?;
+    if left == 0 || left > EXPIRY_WARNING_SECS {
+        return None;
+    }
+    let when = match left.div_ceil(DAY_SECS) {
+        1 => "within a day".to_owned(),
+        days => format!("in {days} days"),
+    };
+    Some(format!(
+        "Spotify Soloist expires {when}. To keep playing, {SOLOIST_RENEWAL_STEP}, then restart OxyTune."
+    ))
+}
+
+/// Reads the build date from the first line of Soloist's log, for example
+/// `... soloist 2.1.1.5 build 1797962514 (20261222) ...`.
+fn read_build_expiry(log_path: &Path) -> Option<u64> {
+    let mut head = Vec::new();
+    fs::File::open(log_path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut head)
+        .ok()?;
+    parse_build_expiry(&String::from_utf8_lossy(&head))
+}
+
+fn parse_build_expiry(log: &str) -> Option<u64> {
+    let line = log.lines().find(|line| line.contains("soloist "))?;
+    let (_, build) = line.split_once(" build ")?;
+    let build: u64 = build.split_whitespace().next()?.parse().ok()?;
+    build.checked_add(BUILD_LIFETIME_SECS)
+}
+
 fn read_endpoint(data_dir: &Path) -> Option<(String, u16)> {
     let addr = fs::read_to_string(data_dir.join("ws.addr")).ok()?;
     let port = fs::read_to_string(data_dir.join("ws.port")).ok()?;
@@ -1340,6 +1388,28 @@ mod tests {
         assert!(!base.same_process(&renamed));
     }
 
+    #[test]
+    fn build_expiry_is_read_from_the_startup_log() {
+        let log = "2026-01-01 10:00:00.000: soloist 1.2.3.4 build 1700000000 (20231114) (gabc) (linux/x86_64)\nmore";
+        assert_eq!(parse_build_expiry(log), Some(1_700_000_000 + 90 * DAY_SECS));
+        assert_eq!(parse_build_expiry("soloist 9 (new format)"), None);
+        assert_eq!(parse_build_expiry("soloist 9 build next (x)"), None);
+        assert_eq!(parse_build_expiry(""), None);
+    }
+
+    #[test]
+    fn expiry_warning_covers_only_the_last_week() {
+        let expiry = 1_700_000_000;
+        assert_eq!(expiry_warning(expiry, expiry - 7 * DAY_SECS - 1), None);
+        assert_eq!(expiry_warning(expiry, expiry), None);
+        assert_eq!(expiry_warning(expiry, expiry + 1), None);
+        let text = |left| expiry_warning(expiry, expiry - left).unwrap();
+        assert!(text(7 * DAY_SECS).contains("in 7 days"));
+        assert!(text(DAY_SECS + 1).contains("in 2 days"));
+        assert!(text(DAY_SECS).contains("within a day"));
+        assert!(text(60).contains("--renew-soloist"));
+    }
+
     /// A stand-in for Soloist: a shell script that runs `body`.
     #[cfg(unix)]
     fn fake_soloist(root: &Path, body: &str) -> SoloistConfig {
@@ -1379,7 +1449,7 @@ mod tests {
         let config = fake_soloist(
             temp.path(),
             &format!(
-                "printf 127.0.0.1 > '{data}/ws.addr'\nprintf {port} > '{data}/ws.port'\nwhile [ ! -e '{data}/stop' ]; do sleep 0.02; done\nexit 10",
+                "echo 'soloist 1.2.3.4 build 1700000000 (20231114)'\nprintf 127.0.0.1 > '{data}/ws.addr'\nprintf {port} > '{data}/ws.port'\nwhile [ ! -e '{data}/stop' ]; do sleep 0.02; done\nexit 10",
                 data = temp.path().join("data").display()
             ),
         );
@@ -1396,6 +1466,10 @@ mod tests {
         };
         let (backend, socket) = tokio::join!(SoloistBackend::connect(config), server);
         let mut backend = backend.unwrap();
+        assert_eq!(
+            backend.expires_at_unix_secs(),
+            Some(1_700_000_000 + BUILD_LIFETIME_SECS)
+        );
         drop(socket);
         fs::write(stop, "").unwrap();
         let error = backend.next_event().await.unwrap_err();
