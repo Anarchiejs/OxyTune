@@ -5,12 +5,15 @@
 //! continuous shuffled or ordered playback ([`queue`]), the generic playback
 //! runtime ([`player`]), the controllable desktop engine ([`engine`]),
 //! playlist snapshot monitoring ([`sync`]), rate-limit helpers
-//! ([`rate_limit`]), and the official Spotify Soloist backend ([`soloist`]).
+//! ([`rate_limit`]), the official Spotify Soloist backend ([`soloist`]), and
+//! native playback of the user's own audio files ([`local`]).
 
 pub mod auth;
 pub mod engine;
+pub mod local;
 pub mod player;
 pub mod playlist;
+pub mod quality;
 pub mod queue;
 pub mod rate_limit;
 pub mod soloist;

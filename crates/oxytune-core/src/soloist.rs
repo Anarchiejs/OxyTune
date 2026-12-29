@@ -5,6 +5,7 @@
 //! WebSocket API, enforces OxyTune's shuffled order, and preloads the lookahead
 //! track into Soloist's queue so tracks follow without Soloist autoplay.
 
+use crate::quality::{self, AudioQuality, AudioQualityReport};
 use std::{
     fs,
     io::Read,
@@ -66,6 +67,9 @@ pub struct SoloistConfig {
     pub start_timeout: Duration,
     /// Volume Soloist starts with (`--initial-volume`), when set.
     pub initial_volume: Option<u8>,
+    /// Streaming quality stored in Soloist's settings before it starts;
+    /// `None` leaves them untouched.
+    pub audio_quality: Option<AudioQuality>,
 }
 
 impl SoloistConfig {
@@ -84,18 +88,21 @@ impl SoloistConfig {
             pairing_timeout: DEFAULT_PAIRING_TIMEOUT,
             start_timeout: DEFAULT_START_TIMEOUT,
             initial_volume: None,
+            audio_quality: None,
         }
     }
 
     /// Whether a running Soloist started with `self` serves `other` as well.
     ///
-    /// Only the process identity matters (binary, directories, device name);
-    /// the initial volume and timeouts do not require a restart.
+    /// Only the process identity (binary, directories, device name) and the
+    /// streaming quality, read at startup, matter; the initial volume and
+    /// timeouts do not require a restart.
     pub fn same_process(&self, other: &SoloistConfig) -> bool {
         self.executable == other.executable
             && self.data_dir == other.data_dir
             && self.cache_dir == other.cache_dir
             && self.device_name == other.device_name
+            && self.audio_quality == other.audio_quality
     }
 }
 
@@ -183,6 +190,8 @@ pub enum SoloistEvent {
         position: PlaybackPosition,
         /// Volume percentage, when supplied.
         volume: Option<u8>,
+        /// Streaming quality of the current item, when known.
+        audio_quality: Option<AudioQualityReport>,
         /// Whether Soloist is the active Connect device.
         is_active: bool,
         /// Shuffle/repeat options.
@@ -255,6 +264,7 @@ pub fn parse_event(event: &Value) -> SoloistEvent {
             item: event.get("item").and_then(parse_item),
             position: parse_position(event),
             volume: event_volume(event),
+            audio_quality: parse_audio_quality(event),
             is_active: event
                 .get("is_active")
                 .and_then(Value::as_bool)
@@ -397,6 +407,18 @@ fn parse_options(event: &Value) -> PlaybackOptions {
     }
 }
 
+fn parse_audio_quality(event: &Value) -> Option<AudioQualityReport> {
+    let quality = event.get("audio_quality")?;
+    let tier = quality.get("tier").and_then(Value::as_str)?;
+    (tier != "unknown").then(|| AudioQualityReport {
+        tier: tier.to_owned(),
+        bit_depth: quality
+            .get("source_bit_depth")
+            .and_then(Value::as_u64)
+            .and_then(|depth| u8::try_from(depth).ok()),
+    })
+}
+
 fn event_volume(event: &Value) -> Option<u8> {
     event
         .get("volume")
@@ -451,6 +473,13 @@ impl SoloistBackend {
             }
             let _ = fs::remove_file(config.data_dir.join("ws.addr"));
             let _ = fs::remove_file(config.data_dir.join("ws.port"));
+        }
+
+        // Only while no Soloist is running on this directory (checked above).
+        if let Some(quality) = config.audio_quality {
+            if let Err(error) = quality::apply(&config.data_dir, quality) {
+                tracing::warn!("Could not set the streaming quality: {error}");
+            }
         }
 
         let log_path = config.cache_dir.join("soloist.log");
@@ -1251,6 +1280,7 @@ mod tests {
             "item": {"uri": "spotify:track:abc", "entity_type": "track"},
             "position": {"position_ms": 45000, "timestamp_ms": 1747654321000_u64, "speed": 1.0},
             "volume": 65,
+            "audio_quality": {"tier": "lossless", "source_bit_depth": 16},
             "is_active": true
         });
         assert_eq!(
@@ -1268,6 +1298,10 @@ mod tests {
                     speed: 1.0,
                 },
                 volume: Some(65),
+                audio_quality: Some(AudioQualityReport {
+                    tier: "lossless".to_owned(),
+                    bit_depth: Some(16),
+                }),
                 is_active: true,
                 options: PlaybackOptions::default(),
             }
@@ -1382,6 +1416,9 @@ mod tests {
         let mut louder = base.clone();
         louder.initial_volume = Some(80);
         assert!(base.same_process(&louder));
+        let mut finer = base.clone();
+        finer.audio_quality = Some(AudioQuality::Lossless);
+        assert!(!base.same_process(&finer));
         let moved = SoloistConfig::new("soloist.exe", "other-data", "cache");
         assert!(!base.same_process(&moved));
         let renamed = SoloistConfig::new("other\\soloist.exe", "data", "cache");

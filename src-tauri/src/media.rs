@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use oxytune_core::engine::{EngineHandle, PlayerState};
+use oxytune_core::engine::{EngineHandle, NowPlaying, PlayerState};
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
     SeekDirection,
@@ -85,6 +85,13 @@ pub fn update(app: &AppHandle, state: &PlayerState) {
         if let Err(error) = controls.set_metadata(metadata) {
             tracing::debug!(%error, "Could not update OS media metadata");
         }
+        if track
+            .cover_url
+            .as_deref()
+            .is_some_and(crate::covers::is_local_cover)
+        {
+            add_local_cover(app, track.clone());
+        }
     }
 
     let progress = MediaPosition(Duration::from_millis(state.position_ms));
@@ -99,6 +106,54 @@ pub fn update(app: &AppHandle, state: &PlayerState) {
     };
     if let Err(error) = controls.set_playback(playback) {
         tracing::debug!(%error, "Could not update OS media playback state");
+    }
+}
+
+/// Extracting the art of a local file can wait for a slow disk, so the media
+/// overlay gets it a moment after the text.
+fn add_local_cover(app: &AppHandle, track: NowPlaying) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(url) = crate::local_cover_file(&app, track.cover_url.as_deref().unwrap_or(""))
+            .ok()
+            .and_then(|path| file_url(&path))
+        else {
+            return;
+        };
+        let still_current = app
+            .state::<EngineHandle>()
+            .snapshot()
+            .track
+            .is_some_and(|current| current.uri == track.uri);
+        let media_state = app.state::<MediaState>();
+        let mut guard = media_state
+            .controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(controls) = guard.as_mut().filter(|_| still_current) else {
+            return;
+        };
+        let artists = track.artists.join(", ");
+        let metadata = MediaMetadata {
+            title: Some(track.title.as_str()),
+            artist: (!artists.is_empty()).then_some(artists.as_str()),
+            album: (!track.album.is_empty()).then_some(track.album.as_str()),
+            cover_url: Some(&url),
+            duration: Some(Duration::from_millis(track.duration_ms)),
+        };
+        if let Err(error) = controls.set_metadata(metadata) {
+            tracing::debug!(%error, "Could not add the cover to the OS media overlay");
+        }
+    });
+}
+
+/// The form souvlaki expects: a plain Windows path after `file://`, a real
+/// URL elsewhere.
+fn file_url(path: &std::path::Path) -> Option<String> {
+    if cfg!(windows) {
+        Some(format!("file://{}", path.display()))
+    } else {
+        reqwest::Url::from_file_path(path).ok().map(String::from)
     }
 }
 

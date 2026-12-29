@@ -8,14 +8,22 @@ rust-version.workspace = true
 authors.workspace = true
 
 [dependencies]
+ape-decoder.workspace = true
 async-trait.workspace = true
+cpal.workspace = true
 directories.workspace = true
+dsd-file.workspace = true
+dsd-pcm.workspace = true
 futures-util.workspace = true
+lofty.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rspotify.workspace = true
+rubato.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+symphonia.workspace = true
+symphonia-opus.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

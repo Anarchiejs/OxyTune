@@ -11,7 +11,8 @@ use oxytune_core::{
     auth::{
         default_config_dir, validate_redirect_uri, AuthConfig, Authenticator, DEFAULT_REDIRECT_URI,
     },
-    engine::EngineInit,
+    engine::{EngineInit, LocalInit, SpotifyInit},
+    quality::AudioQuality,
     soloist::SoloistConfig,
     sync::DEFAULT_SYNC_INTERVAL,
 };
@@ -20,6 +21,8 @@ use serde::{Deserialize, Serialize};
 const SETTINGS_FILE: &str = "settings.json";
 /// Filename of the small last-playback/volume session in the config directory.
 pub const PLAYBACK_STATE_FILE: &str = "playback-state.json";
+/// The same for local files, so that each source resumes where it was.
+pub const LOCAL_PLAYBACK_STATE_FILE: &str = "playback-state-local.json";
 
 /// Full desktop configuration. It contains no tokens and no Soloist API key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,6 +57,16 @@ pub struct AppSettings {
     /// Window backdrop: `solid` (default), `mica`, or `acrylic`. Only the
     /// visible window uses it; the windowless background process is unaffected.
     pub window_material: String,
+    /// Streaming quality: `auto` (default), `normal`, `high`, `very-high`, or
+    /// `lossless`. Experimental: see `oxytune_core::quality`.
+    pub audio_quality: String,
+    /// Where music comes from: `spotify` (default) or `local`.
+    pub music_source: String,
+    /// Ask for the music source at every launch; nothing starts before the
+    /// answer.
+    pub ask_source_on_launch: bool,
+    /// Folder whose audio files are played by the `local` source.
+    pub local_folder: String,
 }
 
 /// Accepted values for [`AppSettings::window_material`].
@@ -76,6 +89,10 @@ impl Default for AppSettings {
             open_window_on_launch: false,
             onboarding_completed: false,
             window_material: "solid".to_owned(),
+            audio_quality: "auto".to_owned(),
+            music_source: "spotify".to_owned(),
+            ask_source_on_launch: true,
+            local_folder: String::new(),
         }
     }
 }
@@ -100,7 +117,35 @@ impl AppSettings {
         } else {
             "solid".to_owned()
         };
+        let quality = self.audio_quality.trim().to_ascii_lowercase();
+        self.audio_quality = if AudioQuality::SETTINGS.contains(&quality.as_str()) {
+            quality
+        } else {
+            "auto".to_owned()
+        };
+        self.music_source = if self.music_source.trim().eq_ignore_ascii_case("local") {
+            "local".to_owned()
+        } else {
+            "spotify".to_owned()
+        };
+        self.local_folder = self.local_folder.trim().to_owned();
         self
+    }
+
+    /// Whether the user's own files are played instead of Spotify.
+    pub fn plays_local_files(&self) -> bool {
+        self.music_source == "local"
+    }
+
+    /// The settings after choosing a source, and optionally a folder, when
+    /// OxyTune asks at launch.
+    pub fn with_source(mut self, source: &str, folder: Option<String>, remember: bool) -> Self {
+        self.music_source = source.to_owned();
+        if let Some(folder) = folder {
+            self.local_folder = folder;
+        }
+        self.ask_source_on_launch = !remember;
+        self.normalized()
     }
 
     /// Checks the connection fields needed before a playlist is chosen.
@@ -117,6 +162,10 @@ impl AppSettings {
 
     /// Checks the fields needed to run the configured engine.
     pub fn validate(&self) -> Result<(), String> {
+        if self.plays_local_files() {
+            // Local playback needs no Spotify setup at all.
+            return validate_local_folder(&self.local_folder);
+        }
         self.validate_connection()?;
         if self.playlist.trim().is_empty() {
             return Err("A playlist ID, URI, or URL is required.".to_owned());
@@ -139,8 +188,16 @@ impl SettingsState {
     pub fn load() -> Result<Self, String> {
         let config_dir = config_dir()?;
         let path = config_dir.join(SETTINGS_FILE);
+        Ok(Self {
+            current: RwLock::new(Self::read(&path)?),
+            path,
+            config_dir,
+        })
+    }
+
+    fn read(path: &Path) -> Result<AppSettings, String> {
         let mut settings = if path.is_file() {
-            let text = fs::read_to_string(&path)
+            let text = fs::read_to_string(path)
                 .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             serde_json::from_str::<AppSettings>(text)
@@ -150,11 +207,7 @@ impl SettingsState {
         };
         settings = settings.normalized();
         apply_environment_overrides(&mut settings);
-        Ok(Self {
-            path,
-            config_dir,
-            current: RwLock::new(settings.normalized()),
-        })
+        Ok(settings.normalized())
     }
 
     /// A copy of the effective settings.
@@ -211,6 +264,48 @@ impl SettingsState {
         self.persist(next.normalized()).map(|_| ())
     }
 
+    /// Saves the source chosen when OxyTune asks for it.
+    ///
+    /// Spotify only needs its connection here: a missing playlist is chosen in
+    /// the guided first run.
+    pub fn choose_source(
+        &self,
+        source: &str,
+        folder: Option<String>,
+        remember: bool,
+    ) -> Result<AppSettings, String> {
+        let mut current = self.current();
+        if source != "local" && current.client_id.is_empty() {
+            // OxyTune Setup may have connected Spotify in the meantime.
+            current = Self::read(&self.path)?;
+            if current.client_id.is_empty() {
+                return Err(
+                    "Spotify is not connected yet. Run “OxyTune Setup” from your applications menu, then choose Spotify again."
+                        .to_owned(),
+                );
+            }
+        }
+        let next = current.with_source(source, folder, remember);
+        if next.plays_local_files() {
+            validate_local_folder(&next.local_folder)?;
+        } else {
+            next.validate_connection()?;
+        }
+        self.persist(next)
+    }
+
+    /// What the engine does when the application starts.
+    pub fn startup_init(&self) -> EngineInit {
+        let current = self.current();
+        if current.ask_source_on_launch {
+            return EngineInit::ChooseSource;
+        }
+        self.engine_init(&current, true).unwrap_or_else(|error| {
+            tracing::warn!(%error, "The saved music source is not usable; asking again");
+            EngineInit::ChooseSource
+        })
+    }
+
     /// Builds the engine initializer for these settings.
     ///
     /// `resume_playback` is true for application startup (honouring the saved
@@ -249,13 +344,24 @@ impl SettingsState {
     }
 }
 
-/// Builds an `EngineInit` from settings; also used at startup before the
-/// `SettingsState` has been managed as Tauri state.
-pub fn engine_init(
+/// Builds an `EngineInit` from settings.
+fn engine_init(
     settings: &AppSettings,
     config_dir: &Path,
     resume_playback: bool,
 ) -> Result<EngineInit, String> {
+    let poll_interval = Duration::from_secs(settings.poll_interval_secs.clamp(1, 3600));
+    let resume_on_launch = resume_playback && settings.resume_on_launch;
+    if settings.plays_local_files() {
+        return Ok(EngineInit::Local(LocalInit {
+            folder: PathBuf::from(&settings.local_folder),
+            poll_interval,
+            resume_on_launch,
+            remember_volume: settings.remember_volume,
+            state_path: config_dir.join(LOCAL_PLAYBACK_STATE_FILE),
+            shuffle_enabled: settings.shuffle_enabled,
+        }));
+    }
     settings.validate_connection()?;
     let auth_config = AuthConfig::new(
         settings.client_id.clone(),
@@ -269,21 +375,22 @@ pub fn engine_init(
     } else {
         PathBuf::from(settings.soloist_bin.trim())
     };
-    let soloist = SoloistConfig::new(
+    let mut soloist = SoloistConfig::new(
         soloist_bin,
         config_dir.join("soloist-data"),
         config_dir.join("soloist-cache"),
     );
-    Ok(EngineInit {
+    soloist.audio_quality = Some(AudioQuality::from_setting(&settings.audio_quality));
+    Ok(EngineInit::Spotify(Box::new(SpotifyInit {
         authenticator,
         soloist,
         playlist: settings.playlist.clone(),
-        poll_interval: Duration::from_secs(settings.poll_interval_secs.clamp(1, 3600)),
-        resume_on_launch: resume_playback && settings.resume_on_launch,
+        poll_interval,
+        resume_on_launch,
         remember_volume: settings.remember_volume,
         state_path: config_dir.join(PLAYBACK_STATE_FILE),
         shuffle_enabled: settings.shuffle_enabled,
-    })
+    })))
 }
 
 /// Returns the OxyTune configuration directory used by both the CLI cache and
@@ -344,6 +451,20 @@ fn local_soloist_fallback() -> PathBuf {
         .ok()
         .map(|local| PathBuf::from(local).join("OxyTune/soloist/soloist.exe"))
         .unwrap_or_else(|| PathBuf::from("soloist.exe"))
+}
+
+fn validate_local_folder(folder: &str) -> Result<(), String> {
+    if folder.trim().is_empty() {
+        return Err("Choose the folder that contains your music.".to_owned());
+    }
+    let path = Path::new(folder.trim());
+    if !path.is_absolute() {
+        return Err("The music folder must be a full path.".to_owned());
+    }
+    if !path.is_dir() {
+        return Err("The music folder was not found at that path.".to_owned());
+    }
+    Ok(())
 }
 
 fn validate_soloist_bin(path: &str) -> Result<(), String> {
@@ -457,5 +578,46 @@ mod tests {
         assert_eq!(settings.client_id, "id");
         assert_eq!(settings.playlist, "playlist");
         assert_eq!(settings.poll_interval_secs, 1);
+    }
+
+    #[test]
+    fn older_settings_files_keep_spotify_and_ask_for_the_source() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"clientId":"abc","playlist":"xyz"}"#).unwrap();
+        assert!(!settings.plays_local_files());
+        assert!(settings.ask_source_on_launch);
+        assert!(settings.local_folder.is_empty());
+    }
+
+    #[test]
+    fn local_playback_needs_a_folder_but_no_spotify_setup() {
+        let folder = std::env::temp_dir();
+        let settings = AppSettings::default().with_source(
+            "local",
+            Some(folder.to_string_lossy().into_owned()),
+            true,
+        );
+        assert!(settings.client_id.is_empty());
+        assert!(!settings.ask_source_on_launch);
+        assert!(settings.validate().is_ok());
+        let init = engine_init(&settings, Path::new("config"), true).unwrap();
+        let EngineInit::Local(init) = init else {
+            panic!("expected local playback");
+        };
+        assert_eq!(init.folder, folder);
+        assert!(init.state_path.ends_with(LOCAL_PLAYBACK_STATE_FILE));
+
+        for folder in ["", "relative/music", "/no/such/oxytune/folder"] {
+            let settings =
+                AppSettings::default().with_source("local", Some(folder.to_owned()), false);
+            assert!(settings.validate().is_err(), "folder {folder:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_sources_fall_back_to_spotify() {
+        let settings = AppSettings::default().with_source("tape", None, false);
+        assert!(!settings.plays_local_files());
+        assert!(settings.ask_source_on_launch);
     }
 }

@@ -19,6 +19,7 @@ doc = false
 base64 = "=0.22.1"
 oxytune-core = { path = "../crates/oxytune-core" }
 reqwest.workspace = true
+rfd = { version = "=0.18.0", default-features = false, features = ["gtk3"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "=0.10.9"

@@ -87,6 +87,7 @@
   const searchPanel = $("search-panel");
   const searchBody = searchPanel.querySelector(".side-panel-body");
   const playlistSearch = $("playlist-search");
+  const searchRefresh = $("search-refresh");
   const searchNotice = $("search-notice");
   const searchStatus = $("search-status");
   const searchError = $("search-error");
@@ -100,6 +101,16 @@
   const sleepSetTracks = $("sleep-set-tracks");
   const sleepCancel = $("sleep-cancel");
   const sleepError = $("sleep-error");
+  const sourcePanel = $("source-panel");
+  const sourceSpotify = $("source-spotify");
+  const sourceLocal = $("source-local");
+  const sourceLocalDetail = $("source-local-detail");
+  const sourceChangeFolder = $("source-change-folder");
+  const sourceFolderForm = $("source-folder-form");
+  const sourceFolder = $("source-folder");
+  const sourceBrowse = $("source-browse");
+  const sourceRemember = $("source-remember");
+  const sourceError = $("source-error");
   const onboardingLayer = $("onboarding-layer");
   const tourOverlay = $("tour-overlay");
   const tourRing = $("tour-ring");
@@ -168,6 +179,10 @@
   let searchNoticeTimer = 0;
   let panelStack = [];
   const panelTimers = new Map();
+  let sourceActive = false;
+  let sourceBusy = false;
+  let sourceFolderSaved = "";
+  let shownNotice = "";
   let onboardingActive = false;
   let onboardingBooting = false;
   let onboardingPhase = "idle";
@@ -1017,13 +1032,14 @@
 
   function applyLayerInertState() {
     const top = topPanelEntry()?.el || null;
+    sourcePanel.inert = Boolean(top);
     if (top) {
       playerView.inert = true;
       overlay.inert = true;
       for (const panel of panels) panel.inert = panel !== top;
       return;
     }
-    if (onboardingActive) {
+    if (onboardingActive || sourceActive) {
       playerView.inert = true;
       overlay.inert = true;
       for (const panel of panels) panel.inert = true;
@@ -1043,7 +1059,7 @@
       titlebarBack.setAttribute("aria-label", backLabel);
       titlebarBack.title = top ? "Go back (Esc)" : "Exit immersive view (Esc)";
     }
-    currentView = top ? top.el.dataset.panel || "player" : "player";
+    currentView = top ? top.el.dataset.panel || "player" : sourceActive ? "source" : "player";
     if (app.dataset.view !== currentView) app.dataset.view = currentView;
     applyViewTone(currentView);
   }
@@ -1207,7 +1223,10 @@
     if (next.status === "starting") {
       overlay.classList.remove("error");
       overlayTitle.textContent = "Starting OxyTune…";
-      overlayText.textContent = "Connecting to Spotify and preparing your shuffled playlist.";
+      overlayText.textContent =
+        next.source === "local"
+          ? "Reading the audio files in your music folder."
+          : "Connecting to Spotify and preparing your shuffled playlist.";
       retryButton.hidden = true;
       retryButton.disabled = false;
       overlaySettings.hidden = true;
@@ -1285,6 +1304,130 @@
       return;
     }
     hidePanel(top.el);
+  }
+
+  // Music source ----------------------------------------------------------------
+
+  const isLocal = () => state?.source === "local";
+
+  function showSourceError(message) {
+    sourceError.textContent = message;
+    sourceError.hidden = !message;
+  }
+
+  function setSourceBusy(busy) {
+    sourceBusy = busy;
+    sourcePanel.classList.toggle("is-busy", busy);
+    sourcePanel.setAttribute("aria-busy", String(busy));
+  }
+
+  function showSourceFolderStep() {
+    sourceFolder.value = sourceFolder.value || sourceFolderSaved;
+    sourceFolderForm.hidden = false;
+    sourceChangeFolder.hidden = true;
+    sourceBrowse.focus({ preventScroll: true });
+    sourceFolderForm.scrollIntoView({ block: "nearest" });
+  }
+
+  // The settings can change while the question is on screen.
+  function renderSourceSettings(settings) {
+    sourceFolderSaved = settings?.localFolder || "";
+    sourceRemember.checked = settings ? settings.askSourceOnLaunch === false : false;
+    sourceLocalDetail.textContent = sourceFolderSaved || "Music saved on this computer";
+    sourceLocalDetail.title = sourceFolderSaved;
+    sourceFolder.value = sourceFolderSaved;
+    sourceChangeFolder.hidden = !sourceFolderSaved || !sourceFolderForm.hidden;
+  }
+
+  function startSourceChooser() {
+    if (sourceActive) return;
+    sourceActive = true;
+    if (panelStack.length) clearPanelsImmediate();
+    if (immersive) setImmersive(false, { animate: false });
+    setSourceBusy(false);
+    showSourceError("");
+    sourceFolderForm.hidden = true;
+    sourcePanel.hidden = false;
+    sourcePanel.dataset.state = "opening";
+    void sourcePanel.offsetWidth;
+    sourcePanel.dataset.state = "open";
+    syncPanelsUi();
+    invoke("get_settings")
+      .then((settings) => {
+        renderSourceSettings(settings);
+        const preferred = settings.musicSource === "local" ? sourceLocal : sourceSpotify;
+        if (sourceActive && !panelStack.length) preferred.focus({ preventScroll: true });
+      })
+      .catch((error) => showSourceError(errorText(error)));
+  }
+
+  function finishSourceChooser() {
+    if (!sourceActive) return;
+    sourceActive = false;
+    sourcePanel.dataset.state = "closing";
+    syncPanelsUi();
+    window.setTimeout(() => {
+      if (!sourceActive) sourcePanel.hidden = true;
+    }, motionAllowed() ? 215 : 0);
+  }
+
+  async function chooseSource(source, folder = null) {
+    if (sourceBusy) return;
+    setSourceBusy(true);
+    showSourceError("");
+    try {
+      await invoke("choose_source", { source, folder, remember: sourceRemember.checked });
+    } catch (error) {
+      setSourceBusy(false);
+      showSourceError(errorText(error));
+      if (source === "local") showSourceFolderStep();
+    }
+  }
+
+  // Fills `input` with the folder picked in the system dialog.
+  async function browseFolder(input, button, onError) {
+    button.disabled = true;
+    try {
+      const folder = await invoke("pick_local_folder", { current: input.value.trim() || null });
+      if (folder) input.value = folder;
+      return folder;
+    } catch (error) {
+      onError(errorText(error));
+      return null;
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  // Wording that depends on where the music comes from.
+  function applySourceTexts(source) {
+    const local = source === "local";
+    const collection = local ? "music" : "playlist";
+    if (app.dataset.source === (source || "")) return;
+    app.dataset.source = source || "";
+    searchOpen.setAttribute("aria-label", `Search ${collection}`);
+    searchOpen.title = `Search ${collection} (/)`;
+    $("search-title").textContent = `Search ${collection}`;
+    $("search-kicker").textContent = local ? "Your music folder" : "Your playlist";
+    searchRefresh.hidden = !local;
+    playlistSearch.setAttribute("aria-label", local ? "Search your music folder" : "Search this playlist");
+    searchResults.setAttribute("aria-label", local ? "Music folder search results" : "Playlist search results");
+  }
+
+  // Skipped files are mentioned once, and again only when the folder changed.
+  // The page is created anew for every window, so the last notice is stored.
+  const NOTICE_KEY = "oxytune-library-notice";
+
+  function showLibraryNotice(notice) {
+    if (!notice || notice === shownNotice) return;
+    shownNotice = notice;
+    try {
+      if (localStorage.getItem(NOTICE_KEY) === notice) return;
+      localStorage.setItem(NOTICE_KEY, notice);
+    } catch {
+      // Without storage the notice is shown once per window.
+    }
+    showMessage(notice, "info", 8000);
   }
 
   // First-run tour and mandatory playlist onboarding --------------------------
@@ -1639,6 +1782,12 @@
   }
 
   function populateSettings(settings) {
+    settingsForm.querySelectorAll('input[name="music-source"]').forEach((input) => {
+      input.checked = input.value === (settings.musicSource === "local" ? "local" : "spotify");
+    });
+    $("setting-ask-source").checked = settings.askSourceOnLaunch !== false;
+    $("setting-local-folder").value = settings.localFolder || "";
+    renderSettingsSource();
     $("setting-playlist").value = settings.playlist || "";
     $("setting-client-id").value = settings.clientId || "";
     $("setting-redirect-uri").value = settings.redirectUri || "";
@@ -1650,6 +1799,7 @@
     $("setting-launch-login").checked = Boolean(settings.launchAtLogin);
     $("setting-open-window").checked = Boolean(settings.openWindowOnLaunch);
     $("setting-shortcuts").checked = Boolean(settings.globalShortcutsEnabled);
+    $("setting-audio-quality").value = settings.audioQuality || "auto";
     const material = normalizeMaterial(settings.windowMaterial);
     settingsForm.querySelectorAll('input[name="window-material"]').forEach((input) => {
       input.checked = input.value === material;
@@ -1660,6 +1810,27 @@
     settingsScroll.scrollTop = 0;
   }
 
+  function selectedMusicSource() {
+    const checked = settingsForm.querySelector('input[name="music-source"]:checked');
+    return checked?.value === "local" ? "local" : "spotify";
+  }
+
+  // Only the settings of the selected source are shown and checked.
+  function renderSettingsSource() {
+    const source = selectedMusicSource();
+    settingsForm.querySelectorAll(".settings-section[data-source]").forEach((section) => {
+      section.hidden = section.dataset.source !== source;
+    });
+    const local = source === "local";
+    $("sync-heading").textContent = local ? "Folder updates" : "Playlist sync";
+    $("sync-label").textContent = local
+      ? "Check the music folder every"
+      : "Check the playlist snapshot every";
+    $("sync-hint").textContent = local
+      ? "While music plays, new and removed files update the queue without interrupting it. 90 seconds is the default."
+      : "The snapshot is also checked on every track change. 90 seconds is the default.";
+  }
+
   function collectSettings() {
     const invalid = (fieldId, message) => {
       const error = new Error(message);
@@ -1668,9 +1839,12 @@
     };
     const poll = Number($("setting-sync-interval").value);
     if (!Number.isInteger(poll) || poll < 1 || poll > 3600) {
-      throw invalid("setting-sync-interval", "The playlist sync interval must be a whole number from 1 to 3600 seconds.");
+      throw invalid("setting-sync-interval", "The check interval must be a whole number from 1 to 3600 seconds.");
     }
-    const required = [
+    const musicSource = selectedMusicSource();
+    const required = musicSource === "local" ? [
+      ["setting-local-folder", "Choose the folder that contains your music."],
+    ] : [
       ["setting-playlist", "A playlist ID, URI, or URL is required."],
       ["setting-client-id", "A Spotify Client ID is required."],
       ["setting-redirect-uri", "An OAuth redirect URI is required."],
@@ -1680,6 +1854,9 @@
       if (!$(id).value.trim()) throw invalid(id, message);
     }
     return {
+      musicSource,
+      askSourceOnLaunch: $("setting-ask-source").checked,
+      localFolder: $("setting-local-folder").value.trim(),
       playlist: $("setting-playlist").value.trim(),
       clientId: $("setting-client-id").value.trim(),
       redirectUri: $("setting-redirect-uri").value.trim(),
@@ -1694,6 +1871,7 @@
       windowMaterial: normalizeMaterial(
         settingsForm.querySelector('input[name="window-material"]:checked')?.value,
       ),
+      audioQuality: $("setting-audio-quality").value,
       onboardingCompleted: settingsOnboardingCompleted,
     };
   }
@@ -1732,7 +1910,7 @@
       populateSettings(current);
       showPanel(settingsPanel, {
         returnFocus,
-        initialFocus: $("setting-playlist"),
+        initialFocus: settingsForm.querySelector('input[name="music-source"]:checked'),
       });
     } catch (error) {
       showMessage(errorText(error));
@@ -1996,7 +2174,7 @@
     const enabled = next.shuffleEnabled !== false;
     shuffleToggle.setAttribute("aria-pressed", String(enabled));
     shuffleToggle.title = enabled
-      ? "Shuffle on: click to play in playlist order"
+      ? `Shuffle on: click to play in ${isLocal() ? "folder" : "playlist"} order`
       : "Shuffle off: click to shuffle playback";
   }
 
@@ -2030,10 +2208,10 @@
     if (next.track) {
       title = next.track.title;
       artist = next.track.artists?.length ? next.track.artists.join(", ") : "Unknown artist";
-      album = next.track.album || "Spotify";
+      album = next.track.album || (next.source === "local" ? "Local file" : "Spotify");
       if (next.fromSpotify) album = `${album} \u00b7 from your Spotify app`;
     } else {
-      title = next.status === "setup" ? "Welcome to OxyTune" : "Preparing OxyTune…";
+      title = next.status === "setup" || next.status === "choosing" ? "Welcome to OxyTune" : "Preparing OxyTune…";
       artist = "\u00a0";
       album = "\u00a0";
     }
@@ -2430,7 +2608,7 @@
     });
     if (!searchTracks.length) {
       searchStatus.hidden = false;
-      searchStatus.textContent = "This playlist has no tracks.";
+      searchStatus.textContent = isLocal() ? "This folder has no tracks." : "This playlist has no tracks.";
       return;
     }
     if (!matches.length) {
@@ -2446,7 +2624,7 @@
         : `Showing first ${limit} of ${searchTracks.length} tracks.`
       : query
         ? `${matches.length} match${matches.length === 1 ? "" : "es"}.`
-        : `${searchTracks.length} track${searchTracks.length === 1 ? "" : "s"} in this playlist.`;
+        : `${searchTracks.length} track${searchTracks.length === 1 ? "" : "s"} in this ${isLocal() ? "folder" : "playlist"}.`;
 
     const occurrences = new Map();
     for (const track of matches.slice(0, limit)) {
@@ -2518,7 +2696,7 @@
     searchLoading = true;
     searchError.hidden = true;
     searchNotice.hidden = true;
-    setLoadingStatus(searchStatus, "Loading the playlist…");
+    setLoadingStatus(searchStatus, isLocal() ? "Loading your music…" : "Loading the playlist…");
     renderSkeleton(searchResults, "search", 7);
     try {
       const items = await invoke("get_playlist_tracks");
@@ -2535,6 +2713,45 @@
       searchStatus.hidden = true;
       searchError.textContent = errorText(error);
       searchError.hidden = false;
+    }
+  }
+
+  function rescanSummary(result) {
+    const added = result?.added || 0;
+    const removed = result?.removed || 0;
+    if (!added && !removed) return "Your music folder is up to date.";
+    const parts = [];
+    if (added) parts.push(`${added} new file${added === 1 ? "" : "s"} added`);
+    if (removed) parts.push(`${removed} missing file${removed === 1 ? "" : "s"} removed`);
+    const text = parts.join(", ");
+    return `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
+  }
+
+  // Reads the music folder again on request: files added while playback is
+  // paused are otherwise only found by the next check during playback.
+  async function refreshLibrary() {
+    if (!isLocal() || searchRefresh.disabled) return;
+    searchRefresh.disabled = true;
+    searchRefresh.classList.add("is-busy");
+    searchError.hidden = true;
+    searchNotice.hidden = true;
+    try {
+      const result = await invoke("rescan_library");
+      const request = ++searchRequest;
+      const items = await invoke("get_playlist_tracks");
+      if (request === searchRequest) {
+        searchTracks = Array.isArray(items) ? items : [];
+        searchLoading = false;
+        clearLoadingStatus(searchStatus);
+        renderSearchResults(true);
+      }
+      showSearchNotice(rescanSummary(result));
+    } catch (error) {
+      searchError.textContent = errorText(error);
+      searchError.hidden = false;
+    } finally {
+      searchRefresh.disabled = false;
+      searchRefresh.classList.remove("is-busy");
     }
   }
 
@@ -2621,6 +2838,51 @@
     if (warning) showMessage(warning, "info", 12000);
   }
 
+  const QUALITY_LABELS = {
+    low: "Low",
+    normal: "Normal",
+    high: "High",
+    very_high: "Very high",
+    lossless: "Lossless",
+  };
+
+  // The element keeps its height when empty so the player never shifts.
+  function renderQuality(next) {
+    if (next.source === "local") {
+      renderFileFormat(next.track ? next.fileFormat : null);
+      return;
+    }
+    const quality = next.audioQuality;
+    const label = QUALITY_LABELS[quality?.tier] || "";
+    const badge = $("quality-badge");
+    const depth = label && quality.bitDepth ? ` · ${quality.bitDepth}-bit` : "";
+    badge.textContent = label + depth;
+    badge.dataset.tier = quality?.tier || "";
+    badge.title = "Streaming quality";
+  }
+
+  function formatSampleRate(hertz) {
+    // DSD runs at several megahertz.
+    const [value, unit] = hertz >= 1e6 ? [hertz / 1e6, "MHz"] : [hertz / 1000, "kHz"];
+    return `${Number(value.toFixed(value >= 100 || unit === "MHz" ? 1 : 3))} ${unit}`;
+  }
+
+  // The file's own format: bits for lossless audio, bitrate for lossy audio,
+  // which has no bit depth.
+  function renderFileFormat(format) {
+    const badge = $("quality-badge");
+    const parts = [];
+    if (format) {
+      parts.push(format.codec);
+      if (format.bitDepth) parts.push(`${format.bitDepth}-bit`);
+      else if (format.bitrateKbps) parts.push(`${format.bitrateKbps} kbps`);
+      if (format.sampleRateHz) parts.push(formatSampleRate(format.sampleRateHz));
+    }
+    badge.textContent = parts.join(" · ");
+    badge.dataset.tier = format ? (format.lossless ? "lossless" : "lossy") : "";
+    badge.title = "Quality of this file";
+  }
+
   function applyState(next) {
     if (!next) return;
     const previousUri = state?.track?.uri || lastTrackUri;
@@ -2628,6 +2890,9 @@
       transitionDirection = resolveDirection(next.track.uri, previousUri, Boolean(next.fromSpotify));
     }
     state = next;
+    applySourceTexts(next.source);
+    renderQuality(next);
+    showLibraryNotice(next.libraryNotice);
     checkSoloistExpiry(next);
     renderOverlay(next);
     renderText(next);
@@ -2658,6 +2923,8 @@
       showCoverPlaceholder();
       applyDefaultTheme(true);
     }
+    if (next.status === "choosing") startSourceChooser();
+    else finishSourceChooser();
     if (next.status === "setup") {
       ensureOnboardingStarted();
     } else if (onboardingActive) {
@@ -2724,7 +2991,7 @@
     shuffleToggle.setAttribute("aria-pressed", String(enabled));
     try {
       await invoke("set_shuffle", { enabled });
-      if (feedback) showOsd("shuffle", enabled ? "Shuffle on" : "Playlist order");
+      if (feedback) showOsd("shuffle", enabled ? "Shuffle on" : isLocal() ? "Folder order" : "Playlist order");
       if (state) renderControls(state);
     } catch (error) {
       showMessage(errorText(error), "error");
@@ -2935,6 +3202,7 @@
   queueOpen.addEventListener("click", openQueuePanel);
   sleepOpen.addEventListener("click", openSleepPanel);
   playlistSearch.addEventListener("input", () => renderSearchResults(false));
+  searchRefresh.addEventListener("click", refreshLibrary);
   document.querySelectorAll(".sleep-preset").forEach((button) => {
     button.addEventListener("click", () => setSleepMinutes(button.dataset.minutes));
   });
@@ -2963,6 +3231,24 @@
     selectedPlaylistLabel.hidden = true;
   });
 
+  sourceSpotify.addEventListener("click", () => chooseSource("spotify"));
+  sourceLocal.addEventListener("click", () => {
+    if (sourceFolderSaved) chooseSource("local");
+    else showSourceFolderStep();
+  });
+  sourceChangeFolder.addEventListener("click", showSourceFolderStep);
+  sourceBrowse.addEventListener("click", () => browseFolder(sourceFolder, sourceBrowse, showSourceError));
+  sourceFolderForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    chooseSource("local", sourceFolder.value.trim());
+  });
+  $("source-settings").addEventListener("click", openSettings);
+  settingsForm.querySelectorAll('input[name="music-source"]').forEach((input) => {
+    input.addEventListener("change", renderSettingsSource);
+  });
+  $("setting-browse-folder").addEventListener("click", () =>
+    browseFolder($("setting-local-folder"), $("setting-browse-folder"), (message) => showSettingsError(message)),
+  );
   tourNext.addEventListener("click", () => {
     if (onboardingPhase !== "tour") return;
     if (onboardingIndex < TOUR_STEPS.length - 1) {
@@ -3012,7 +3298,7 @@
     const key = event.key;
     const target = event.target;
     const ctrl = event.ctrlKey || event.metaKey;
-    if (panelStack.length || onboardingActive || !overlay.hidden) return;
+    if (panelStack.length || onboardingActive || sourceActive || !overlay.hidden) return;
     if (ctrl && key === ",") {
       event.preventDefault();
       openSettings();
@@ -3112,6 +3398,10 @@
         trapModalFocus(event);
         return;
       }
+      if (sourceActive) {
+        trapFocusWithin(sourcePanel, event);
+        return;
+      }
       if (onboardingActive) {
         trapFocusWithin(onboardingPhase === "tour" ? tourOverlay : onboardingPicker, event);
       }
@@ -3151,6 +3441,7 @@
     try {
       const previousMaterial = windowMaterial;
       const saved = await invoke("save_settings", { settings: next });
+      if (sourceActive) renderSourceSettings(saved);
       const material = normalizeMaterial(saved?.windowMaterial ?? next.windowMaterial);
       applyMaterial(material);
       closeSettings();

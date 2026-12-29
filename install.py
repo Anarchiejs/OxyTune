@@ -39,7 +39,7 @@ SOLOIST_DOWNLOAD_BASE = "https://soloist-builds.spotifycdn.com"
 VS_BUILD_TOOLS_URL = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
 WEBVIEW2_BOOTSTRAPPER_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 SOLOIST_LIFETIME_SECS = 90 * 24 * 60 * 60
-MIN_RUST_VERSION = (1, 85)
+MIN_RUST_VERSION = (1, 92)
 
 SYSTEM = platform.system()
 MACHINE = platform.machine().lower()
@@ -323,7 +323,7 @@ def ensure_rust() -> None:
         return
 
     if version is not None and shutil.which("rustup"):
-        detail("Rust is older than the required 1.85; updating it.")
+        detail("Rust is older than the required 1.92; updating it.")
         run_interactive(["rustup", "update", "stable"])
         run_interactive(["rustup", "default", "stable"])
     else:
@@ -332,7 +332,7 @@ def ensure_rust() -> None:
     prepend_path(Path.home() / ".cargo" / "bin")
     version = rust_version()
     if version is None or version < MIN_RUST_VERSION:
-        raise InstallerError("Rust 1.85 or newer is required but is not available after installation.")
+        raise InstallerError("Rust 1.92 or newer is required but is not available after installation.")
     detail(f"Rust {'.'.join(str(part) for part in version)} is ready.")
 
 
@@ -504,6 +504,7 @@ def ensure_linux_dependencies() -> None:
         "librsvg2-dev",
         "pkg-config",
         "libdbus-1-dev",
+        "libasound2-dev",
     ]
     fedora_packages = [
         "webkit2gtk4.1-devel",
@@ -519,6 +520,7 @@ def ensure_linux_dependencies() -> None:
         "make",
         "pkgconf-pkg-config",
         "dbus-devel",
+        "alsa-lib-devel",
     ]
     arch_packages = [
         "webkit2gtk-4.1",
@@ -533,6 +535,7 @@ def ensure_linux_dependencies() -> None:
         "xdotool",
         "pkgconf",
         "dbus",
+        "alsa-lib",
     ]
 
     if shutil.which("apt-get"):

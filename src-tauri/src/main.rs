@@ -9,11 +9,14 @@ mod settings;
 mod taskbar;
 mod tray;
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use covers::CoverCache;
 use oxytune_core::{
-    engine::{EngineHandle, NowPlaying, PlayerState},
+    engine::{EngineHandle, EngineInit, LibraryRescan, NowPlaying, PlayerState},
     playlist::{list_user_playlists as fetch_user_playlists, UserPlaylist},
 };
 use settings::{AppSettings, SettingsState};
@@ -77,8 +80,74 @@ fn get_soloist_warning(engine: State<'_, EngineHandle>) -> Option<String> {
 }
 
 #[tauri::command]
-async fn get_cover(url: String, cache: State<'_, Arc<CoverCache>>) -> Result<String, String> {
-    cache.data_url(&url).await
+async fn get_cover(
+    url: String,
+    cache: State<'_, Arc<CoverCache>>,
+    settings: State<'_, SettingsState>,
+) -> Result<String, String> {
+    if !covers::is_local_cover(&url) {
+        return cache.data_url(&url).await;
+    }
+    let cache = Arc::clone(&cache);
+    let folder = PathBuf::from(settings.current().local_folder);
+    tauri::async_runtime::spawn_blocking(move || cache.local_data_url(&url, &folder))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// The cached image of a local file's embedded cover. Blocking.
+pub(crate) fn local_cover_file(app: &AppHandle, reference: &str) -> Result<PathBuf, String> {
+    let folder = PathBuf::from(app.state::<SettingsState>().current().local_folder);
+    app.state::<Arc<CoverCache>>()
+        .local_file(reference, &folder)
+}
+
+/// Starts the source chosen when OxyTune asks at launch.
+#[tauri::command]
+async fn choose_source(
+    source: String,
+    folder: Option<String>,
+    remember: bool,
+    settings: State<'_, SettingsState>,
+    engine: State<'_, EngineHandle>,
+) -> Result<AppSettings, String> {
+    let saved = settings.choose_source(&source, folder, remember)?;
+    let init = settings.engine_init(&saved, true)?;
+    engine.reconfigure(init).await?;
+    Ok(saved)
+}
+
+/// Opens the system's folder picker; `None` when it is cancelled.
+#[tauri::command]
+async fn pick_local_folder(
+    current: Option<String>,
+    window: tauri::WebviewWindow,
+) -> Result<Option<String>, String> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Choose your music folder")
+        .set_parent(&window);
+    if let Some(folder) = current.map(PathBuf::from).filter(|folder| folder.is_dir()) {
+        dialog = dialog.set_directory(folder);
+    }
+    // Native dialogs must be created on the main thread.
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    window
+        .run_on_main_thread(move || {
+            let _ = sender.send(dialog.pick_folder());
+        })
+        .map_err(|error| error.to_string())?;
+    let picked = receiver
+        .await
+        .map_err(|_| "The folder picker could not be opened.".to_owned())?
+        .await;
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let path = folder.path().to_owned();
+    path.into_os_string()
+        .into_string()
+        .map(Some)
+        .map_err(|_| "This folder name contains characters OxyTune cannot store.".to_owned())
 }
 
 #[tauri::command]
@@ -124,6 +193,11 @@ async fn get_up_next(engine: State<'_, EngineHandle>) -> Result<Vec<NowPlaying>,
 #[tauri::command]
 async fn get_playlist_tracks(engine: State<'_, EngineHandle>) -> Result<Vec<NowPlaying>, String> {
     engine.playlist_tracks().await
+}
+
+#[tauri::command]
+async fn rescan_library(engine: State<'_, EngineHandle>) -> Result<LibraryRescan, String> {
+    engine.rescan_library().await
 }
 
 #[tauri::command]
@@ -249,27 +323,40 @@ async fn save_settings(
         }
     };
 
-    // Only the playlist, the Web API connection, and the Soloist binary need
-    // a reload. "Resume on launch" is read at startup only, and the sync
-    // interval and remembered volume are applied live without interrupting
-    // playback.
-    let engine_changed = previous.client_id != saved.client_id
-        || previous.redirect_uri != saved.redirect_uri
-        || previous.playlist != saved.playlist
-        || previous.soloist_bin != saved.soloist_bin;
+    // Only the music source and what it plays need a reload: the folder for
+    // local files; the playlist, the Web API connection, the Soloist binary,
+    // and the streaming quality (read when Soloist starts) for Spotify.
+    // "Resume on launch" is read at startup only, and the sync interval and
+    // remembered volume are applied live without interrupting playback.
+    let source_changed = previous.music_source != saved.music_source;
+    let engine_changed = source_changed
+        || if saved.plays_local_files() {
+            previous.local_folder != saved.local_folder
+        } else {
+            previous.client_id != saved.client_id
+                || previous.redirect_uri != saved.redirect_uri
+                || previous.playlist != saved.playlist
+                || previous.soloist_bin != saved.soloist_bin
+                || previous.audio_quality != saved.audio_quality
+        };
+    // While OxyTune still asks for the source, the answer starts the engine.
+    let choosing = engine.snapshot().status == "choosing";
     let preferences_changed = previous.poll_interval_secs != saved.poll_interval_secs
         || previous.remember_volume != saved.remember_volume;
-    if engine_changed {
-        let init = state.engine_init(&saved, false)?;
+    if engine_changed && !choosing {
+        // The other source continues where it was left.
+        let init = state.engine_init(&saved, source_changed)?;
         if let Err(error) = engine.reconfigure(init).await {
             return Err(format!(
                 "Settings were saved, but the playback engine could not reload: {error}"
             ));
         }
-    } else if preferences_changed {
-        let init = state.engine_init(&saved, false)?;
+    } else if preferences_changed && !choosing {
         engine
-            .update_preferences(init.remember_volume, init.poll_interval)
+            .update_preferences(
+                saved.remember_volume,
+                std::time::Duration::from_secs(saved.poll_interval_secs),
+            )
             .await?;
     }
     if material_changed {
@@ -309,6 +396,8 @@ fn main() {
             retry_playback,
             get_soloist_warning,
             get_cover,
+            choose_source,
+            pick_local_folder,
             get_settings,
             complete_onboarding,
             save_settings,
@@ -316,6 +405,7 @@ fn main() {
             set_shuffle,
             get_up_next,
             get_playlist_tracks,
+            rescan_library,
             move_upcoming,
             play_upcoming,
             make_upcoming_next,
@@ -348,10 +438,12 @@ fn main() {
             let setup_started = std::time::Instant::now();
             let settings_state = SettingsState::load()?;
             let current = settings_state.current();
+            let init = settings_state.startup_init();
+            // A question or the guided first run needs the window.
             let show_on_start = cli_show_window
                 || current.open_window_on_launch
-                || current.playlist.trim().is_empty();
-            let init = settings_state.engine_init(&current, true)?;
+                || matches!(init, EngineInit::ChooseSource)
+                || (!current.plays_local_files() && current.playlist.trim().is_empty());
             let covers = Arc::new(CoverCache::new(settings_state.config_dir())?);
             app.manage(covers);
             app.manage(settings_state);

@@ -2,6 +2,7 @@
 //!
 //! The cache is keyed by the exact Spotify image URL. A cover already on disk
 //! is never downloaded again; errors leave the UI to show its placeholder.
+//! The art embedded in local audio files is extracted into the same cache.
 
 use std::{
     fs,
@@ -12,9 +13,15 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use oxytune_core::local::{
+    library::{is_audio_file, read_cover},
+    COVER_PREFIX,
+};
 use sha2::{Digest, Sha256};
 
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
+/// Art embedded in the user's own files can be a large scan.
+const MAX_LOCAL_COVER_BYTES: u64 = 24 * 1024 * 1024;
 const MAX_CACHE_FILES: usize = 400;
 const MAX_CACHE_BYTES: u64 = 80 * 1024 * 1024;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -102,24 +109,71 @@ impl CoverCache {
                 return Err("Cover art was not a recognized image.".to_owned());
             }
             self.evict_if_needed(bytes.len() as u64)?;
-            let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let temporary = self
-                .directory
-                .join(format!("cover-{}-{nonce}.tmp", std::process::id()));
-            fs::write(&temporary, &bytes)
-                .map_err(|error| format!("Could not write cover cache: {error}"))?;
-            fs::rename(&temporary, &path).map_err(|error| {
-                let _ = fs::remove_file(&temporary);
-                format!("Could not store cover cache: {error}")
-            })?;
+            self.store(&path, &bytes)?;
             bytes.to_vec()
         };
         if bytes.len() as u64 > MAX_COVER_BYTES {
             return Err("Cover art is larger than the allowed limit.".to_owned());
         }
-        let mime =
-            sniff_mime(&bytes).ok_or_else(|| "Cover art was not a recognized image.".to_owned())?;
-        Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
+        to_data_url(&bytes)
+    }
+
+    /// The cached image file with the art embedded in a local audio file.
+    ///
+    /// `reference` must name an audio file inside `folder`, the configured
+    /// music folder. Blocking.
+    pub fn local_file(&self, reference: &str, folder: &Path) -> Result<PathBuf, String> {
+        let audio = local_audio_path(reference, folder)
+            .ok_or_else(|| "The cover is not in the music folder.".to_owned())?;
+        let metadata = fs::metadata(&audio)
+            .map_err(|error| format!("Could not read the audio file: {error}"))?;
+        // A retagged file gets a new cache entry.
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_nanos());
+        let key = format!("{reference}|{}|{modified}", metadata.len());
+        let stem = self.path_for(&key);
+        for (_, extension) in LOCAL_IMAGE_TYPES {
+            let cached = stem.with_extension(extension);
+            if cached.is_file() {
+                return Ok(cached);
+            }
+        }
+        let bytes = read_cover(&audio).ok_or_else(|| "The file has no cover art.".to_owned())?;
+        if bytes.len() as u64 > MAX_LOCAL_COVER_BYTES {
+            return Err("Cover art is larger than the allowed limit.".to_owned());
+        }
+        let extension = sniff_mime(&bytes)
+            .and_then(|mime| LOCAL_IMAGE_TYPES.iter().find(|(known, _)| *known == mime))
+            .map(|(_, extension)| *extension)
+            .ok_or_else(|| "Cover art was not a recognized image.".to_owned())?;
+        self.evict_if_needed(bytes.len() as u64)?;
+        let path = stem.with_extension(extension);
+        self.store(&path, &bytes)?;
+        Ok(path)
+    }
+
+    /// Like [`CoverCache::local_file`], as a data URL for the webview.
+    pub fn local_data_url(&self, reference: &str, folder: &Path) -> Result<String, String> {
+        let path = self.local_file(reference, folder)?;
+        let bytes =
+            fs::read(path).map_err(|error| format!("Could not read cached cover: {error}"))?;
+        to_data_url(&bytes)
+    }
+
+    fn store(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temporary = self
+            .directory
+            .join(format!("cover-{}-{nonce}.tmp", std::process::id()));
+        fs::write(&temporary, bytes)
+            .map_err(|error| format!("Could not write cover cache: {error}"))?;
+        fs::rename(&temporary, path).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            format!("Could not store cover cache: {error}")
+        })
     }
 
     fn evict_if_needed(&self, incoming: u64) -> Result<(), String> {
@@ -129,7 +183,7 @@ impl CoverCache {
             .map_err(|error| format!("Could not read the cover cache: {error}"))?;
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("img") {
+            if !is_cached_cover(&path) {
                 continue;
             }
             let Ok(metadata) = entry.metadata() else {
@@ -147,9 +201,7 @@ impl CoverCache {
                 .map(|entries| {
                     entries
                         .flatten()
-                        .filter(|entry| {
-                            entry.path().extension().and_then(|ext| ext.to_str()) == Some("img")
-                        })
+                        .filter(|entry| is_cached_cover(&entry.path()))
                         .count()
                 })
                 .unwrap_or(0)
@@ -164,6 +216,49 @@ impl CoverCache {
         }
         Ok(())
     }
+}
+
+/// Image types accepted for local covers. The file extension matters to the
+/// system media controls, which read the cached file themselves.
+const LOCAL_IMAGE_TYPES: [(&str, &str); 5] = [
+    ("image/jpeg", "jpg"),
+    ("image/png", "png"),
+    ("image/webp", "webp"),
+    ("image/gif", "gif"),
+    ("image/bmp", "bmp"),
+];
+
+fn is_cached_cover(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension == "img"
+                || LOCAL_IMAGE_TYPES
+                    .iter()
+                    .any(|(_, known)| *known == extension)
+        })
+}
+
+fn to_data_url(bytes: &[u8]) -> Result<String, String> {
+    let mime =
+        sniff_mime(bytes).ok_or_else(|| "Cover art was not a recognized image.".to_owned())?;
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
+/// Resolves a `local-cover:` reference to an audio file of the music folder.
+fn local_audio_path(reference: &str, folder: &Path) -> Option<PathBuf> {
+    let path = PathBuf::from(reference.strip_prefix(COVER_PREFIX)?);
+    let inside = !folder.as_os_str().is_empty()
+        && path.starts_with(folder)
+        && !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+    (inside && is_audio_file(&path)).then_some(path)
+}
+
+/// Whether a cover reference belongs to a local audio file.
+pub fn is_local_cover(reference: &str) -> bool {
+    reference.starts_with(COVER_PREFIX)
 }
 
 pub fn allowed_cover_url_str(url: &str) -> bool {
@@ -238,6 +333,8 @@ fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/gif")
     } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
     } else {
         None
     }
@@ -295,5 +392,21 @@ mod tests {
         assert!(!allowed_cover_url(
             &reqwest::Url::parse("https://127.0.0.1/image.jpg").unwrap()
         ));
+    }
+
+    #[test]
+    fn local_covers_only_come_from_audio_files_in_the_music_folder() {
+        let folder = std::env::temp_dir().join("oxytune-music");
+        let reference = |path: &Path| format!("{COVER_PREFIX}{}", path.display());
+        let song = folder.join("Album/song.flac");
+        assert_eq!(
+            local_audio_path(&reference(&song), &folder),
+            Some(song.clone())
+        );
+        assert!(local_audio_path(&reference(&folder.join("secret.txt")), &folder).is_none());
+        assert!(local_audio_path(&reference(&folder.join("../other/song.mp3")), &folder).is_none());
+        assert!(local_audio_path(&reference(&song), &folder.join("Other")).is_none());
+        assert!(local_audio_path(&reference(&song), Path::new("")).is_none());
+        assert!(local_audio_path(&song.to_string_lossy(), &folder).is_none());
     }
 }

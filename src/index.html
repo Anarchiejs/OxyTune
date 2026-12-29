@@ -80,6 +80,11 @@
       <symbol id="i-browse" viewBox="0 0 24 24">
         <path d="M4 6h15M4 12h15M4 18h9M18 15v5M15.5 17.5h5" />
       </symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24">
+        <path d="M3.5 18V6.8c0-.7.6-1.3 1.3-1.3h4.6l2.1 2.4h7.7c.7 0 1.3.6 1.3 1.3V18c0 .7-.6 1.3-1.3 1.3H4.8c-.7 0-1.3-.6-1.3-1.3Z" />
+        <path d="M13.9 11.2v4.3" />
+        <circle cx="12.4" cy="15.6" r="1.5" />
+      </symbol>
       <symbol id="i-chevron-right" viewBox="0 0 24 24">
         <path d="m9.5 6 6 6-6 6" />
       </symbol>
@@ -272,8 +277,61 @@
             </div>
             <span id="volume-value" class="volume-value">40</span>
           </section>
+          <p class="quality-badge" id="quality-badge" title="Streaming quality"></p>
           <div class="immersive-hint" id="immersive-hint" aria-hidden="true">Click the cover or press Esc to exit</div>
         </div>
+
+        <section id="source-panel" class="panel source-panel" data-state="opening"
+          role="dialog" aria-modal="true" aria-labelledby="source-title" tabindex="-1" hidden>
+          <header class="panel-header">
+            <span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-play" /></svg></span>
+            <div class="panel-titles">
+              <span class="panel-kicker">OxyTune</span>
+              <h2 id="source-title">What do you want to play?</h2>
+            </div>
+          </header>
+          <div class="playlist-picker-body source-body">
+            <div class="source-options">
+              <button id="source-spotify" class="playlist-option source-option" type="button">
+                <span class="playlist-option-art" aria-hidden="true"><svg class="icon"><use href="#i-browse" /></svg></span>
+                <span class="playlist-option-copy">
+                  <strong>Spotify</strong>
+                  <small>Your playlist, played by Spotify Soloist</small>
+                </span>
+                <span class="source-arrow" aria-hidden="true"><svg class="icon"><use href="#i-chevron-right" /></svg></span>
+              </button>
+              <button id="source-local" class="playlist-option source-option" type="button"
+                aria-describedby="source-local-detail">
+                <span class="playlist-option-art" aria-hidden="true"><svg class="icon"><use href="#i-folder" /></svg></span>
+                <span class="playlist-option-copy">
+                  <strong>Local files</strong>
+                  <small id="source-local-detail">Music saved on this computer</small>
+                </span>
+                <span class="source-arrow" aria-hidden="true"><svg class="icon"><use href="#i-chevron-right" /></svg></span>
+              </button>
+              <button id="source-change-folder" class="source-link" type="button" hidden>Choose another folder</button>
+            </div>
+            <form id="source-folder-form" class="source-folder" novalidate hidden>
+              <label class="field">
+                <span class="field-label">Music folder</span>
+                <span class="folder-row">
+                  <input id="source-folder" type="text" autocomplete="off" spellcheck="false"
+                    placeholder="Full path of the folder" />
+                  <button id="source-browse" class="secondary-button" type="button">Browse…</button>
+                </span>
+              </label>
+              <p class="field-hint">OxyTune plays every audio file in this folder and its subfolders. Videos and other files are ignored.</p>
+              <button id="source-folder-play" class="primary-button" type="submit">Use this folder</button>
+            </form>
+            <p id="source-error" class="settings-error" role="alert" hidden></p>
+            <label class="toggle-row source-remember">
+              <span><strong>Remember my choice</strong><small>Start with it next time instead of asking. Settings can change it.</small></span>
+              <input id="source-remember" type="checkbox" class="toggle-input" />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+            <button id="source-settings" class="source-link" type="button">Open Settings</button>
+          </div>
+        </section>
 
         <section id="settings-panel" class="panel settings-panel view-layer" data-panel="settings"
           role="dialog" aria-modal="true" aria-labelledby="settings-title" tabindex="-1" hidden>
@@ -287,6 +345,36 @@
           <form id="settings-form" class="settings-form" novalidate>
             <div class="settings-scroll">
               <section class="settings-section">
+                <h3>Music source</h3>
+                <fieldset class="segmented-field">
+                  <legend class="field-label">Play music from</legend>
+                  <div class="segmented segmented-2" role="radiogroup" aria-label="Play music from">
+                    <label class="segment"><input type="radio" name="music-source" value="spotify" /><span>Spotify</span></label>
+                    <label class="segment"><input type="radio" name="music-source" value="local" /><span>Local files</span></label>
+                    <span class="segment-indicator" aria-hidden="true"></span>
+                  </div>
+                </fieldset>
+                <label class="toggle-row">
+                  <span><strong>Ask at every launch</strong><small>Choose between Spotify and local files each time OxyTune starts. Nothing starts before you answer.</small></span>
+                  <input id="setting-ask-source" type="checkbox" class="toggle-input" />
+                  <span class="toggle-track" aria-hidden="true"></span>
+                </label>
+              </section>
+
+              <section class="settings-section" data-source="local">
+                <h3>Music folder</h3>
+                <label class="field">
+                  <span class="field-label">Folder with your audio files</span>
+                  <span class="folder-row">
+                    <input id="setting-local-folder" type="text" autocomplete="off" spellcheck="false"
+                      placeholder="Full path of the folder" />
+                    <button id="setting-browse-folder" class="secondary-button" type="button">Browse…</button>
+                  </span>
+                </label>
+                <p class="field-hint">Every audio file in this folder and its subfolders is played at its original quality. WMA, WavPack, and other rare formats also need FFmpeg installed on this computer.</p>
+              </section>
+
+              <section class="settings-section" data-source="spotify">
                 <h3>Playlist</h3>
                 <label class="field">
                   <span class="field-label">Spotify playlist ID, URI, or URL</span>
@@ -358,13 +446,28 @@
                   <div><dt><kbd>↑</kbd><kbd>↓</kbd></dt><dd>Volume</dd></div>
                   <div><dt><kbd>M</kbd></dt><dd>Mute / restore</dd></div>
                   <div><dt><kbd>S</kbd></dt><dd>Shuffle on / off</dd></div>
-                  <div><dt><kbd>/</kbd><kbd>Ctrl</kbd><kbd>F</kbd></dt><dd>Search playlist</dd></div>
+                  <div><dt><kbd>/</kbd><kbd>Ctrl</kbd><kbd>F</kbd></dt><dd>Search</dd></div>
                   <div><dt><kbd>Q</kbd></dt><dd>Up next</dd></div>
                   <div><dt><kbd>T</kbd></dt><dd>Sleep timer</dd></div>
                   <div><dt><kbd>F</kbd></dt><dd>Immersive view</dd></div>
                   <div><dt><kbd>Ctrl</kbd><kbd>,</kbd></dt><dd>Settings</dd></div>
                   <div><dt><kbd>Esc</kbd></dt><dd>Close panel or leave immersive view</dd></div>
                 </dl>
+              </section>
+
+              <section class="settings-section" data-source="spotify">
+                <h3>Audio</h3>
+                <label class="field">
+                  <span class="field-label">Streaming quality (experimental)</span>
+                  <select id="setting-audio-quality" aria-describedby="audio-quality-hint">
+                    <option value="auto">Automatic</option>
+                    <option value="normal">Normal</option>
+                    <option value="high">High</option>
+                    <option value="very-high">Very high</option>
+                    <option value="lossless">Lossless</option>
+                  </select>
+                </label>
+                <p class="field-hint" id="audio-quality-hint">Not an official Spotify Soloist option. Changing it restarts Soloist. The bottom of the player shows the quality actually playing.</p>
               </section>
 
               <section class="settings-section">
@@ -382,15 +485,15 @@
               </section>
 
               <section class="settings-section">
-                <h3>Playlist sync</h3>
+                <h3 id="sync-heading">Playlist sync</h3>
                 <label class="field">
-                  <span class="field-label">Check the playlist snapshot every</span>
+                  <span class="field-label" id="sync-label">Check the playlist snapshot every</span>
                   <div class="number-input"><input id="setting-sync-interval" type="number" min="1" max="3600" step="1" inputmode="numeric" required /><span>seconds</span></div>
                 </label>
-                <p class="field-hint">The snapshot is also checked on every track change. 90 seconds is the default.</p>
+                <p class="field-hint" id="sync-hint">The snapshot is also checked on every track change. 90 seconds is the default.</p>
               </section>
 
-              <section class="settings-section">
+              <section class="settings-section" data-source="spotify">
                 <h3>Connection</h3>
                 <label class="field">
                   <span class="field-label">Spotify Client ID</span>
@@ -481,12 +584,16 @@
 
         <section id="search-panel" class="panel side-panel view-layer" data-panel="search"
           role="dialog" aria-modal="true" aria-labelledby="search-title" tabindex="-1" hidden>
-          <header class="panel-header">
+          <header class="panel-header panel-header-row">
             <span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-search" /></svg></span>
             <div class="panel-titles">
-              <span class="panel-kicker">Your playlist</span>
+              <span class="panel-kicker" id="search-kicker">Your playlist</span>
               <h2 id="search-title">Search playlist</h2>
             </div>
+            <button id="search-refresh" class="top-icon-button refresh-button" type="button"
+              aria-label="Refresh music folder" title="Check the folder for new files" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>
+            </button>
           </header>
           <div class="side-panel-body">
             <label class="playlist-search">

@@ -9,7 +9,15 @@
 //! apps. While another device is active the engine only observes; when a
 //! phone starts a track or queues tracks on the OxyTune device, the engine
 //! follows them and returns to its own playlist once they are done.
+//!
+//! With local files as the music source, the [`local_session`] submodule runs
+//! instead: neither Soloist nor any Spotify request is started.
 
+mod local_session;
+
+use local_session::LocalExit;
+
+use crate::quality::AudioQualityReport;
 use std::{
     collections::HashSet,
     fs,
@@ -26,6 +34,7 @@ use tokio::{
 
 use crate::{
     auth::Authenticator,
+    local::FileFormat,
     player::{sync_error_stops_polling, PlayerError},
     playlist::{load_track, PlaylistError, PlaylistTrack},
     queue::{QueueSyncReport, QueuedTrack, ShuffledQueue},
@@ -142,11 +151,22 @@ pub enum SleepTimerStatus {
     Tracks { remaining: u32 },
 }
 
+/// Where the music comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MusicSource {
+    /// A Spotify playlist, played by Spotify Soloist.
+    Spotify,
+    /// Audio files of a folder, played by OxyTune itself.
+    Local,
+}
+
 /// Serialized state returned by the `get_state` command and emitted to windows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerState {
-    /// `starting`, `setup`, `paused`, `buffering`, `playing`, or `error`.
+    /// `choosing`, `starting`, `setup`, `paused`, `buffering`, `playing`, or
+    /// `error`.
     pub status: String,
     /// Fatal startup/backend error shown by the interface, if any.
     pub error: Option<String>,
@@ -187,6 +207,19 @@ pub struct PlayerState {
     /// When the running Soloist build stops working (Unix seconds), if known.
     #[serde(default)]
     pub soloist_expires_at_unix_secs: Option<u64>,
+    /// Streaming quality while Soloist plays here, when it reports one.
+    #[serde(default)]
+    pub audio_quality: Option<AudioQualityReport>,
+    /// The active music source; `None` until the user has chosen one.
+    #[serde(default)]
+    pub source: Option<MusicSource>,
+    /// Real format of the current local file.
+    #[serde(default)]
+    pub file_format: Option<FileFormat>,
+    /// What the user should know about the music folder, for example files
+    /// that were skipped.
+    #[serde(default)]
+    pub library_notice: Option<String>,
 }
 
 impl PlayerState {
@@ -216,6 +249,25 @@ impl PlayerState {
             from_spotify: false,
             spotify_queue: Vec::new(),
             soloist_expires_at_unix_secs: None,
+            audio_quality: None,
+            source: None,
+            file_format: None,
+            library_notice: None,
+        }
+    }
+
+    fn with_source(self, source: MusicSource) -> Self {
+        Self {
+            source: Some(source),
+            ..self
+        }
+    }
+
+    /// Nothing runs until the user picks Spotify or local files.
+    fn choosing() -> Self {
+        Self {
+            status: "choosing".to_owned(),
+            ..Self::starting()
         }
     }
 
@@ -237,9 +289,54 @@ impl PlayerState {
     }
 }
 
-/// Everything the engine needs to initialize from application configuration.
+/// What the engine should run.
 #[derive(Clone)]
-pub struct EngineInit {
+pub enum EngineInit {
+    /// Wait for the user to choose a music source; nothing is started.
+    ChooseSource,
+    /// Play a Spotify playlist through Soloist.
+    Spotify(Box<SpotifyInit>),
+    /// Play the audio files of a folder.
+    Local(LocalInit),
+}
+
+impl EngineInit {
+    fn update_preferences(&mut self, remember_volume: bool, poll_interval: Duration) {
+        match self {
+            Self::ChooseSource => {}
+            Self::Spotify(init) => {
+                init.remember_volume = remember_volume;
+                init.poll_interval = poll_interval;
+            }
+            Self::Local(init) => {
+                init.remember_volume = remember_volume;
+                init.poll_interval = poll_interval;
+            }
+        }
+    }
+}
+
+/// Configuration of local playback. The fields shared with [`SpotifyInit`]
+/// have the same meaning.
+#[derive(Debug, Clone)]
+pub struct LocalInit {
+    /// Music folder; empty until the user has chosen one.
+    pub folder: PathBuf,
+    /// How often the folder is checked for changes while playing.
+    pub poll_interval: Duration,
+    /// Resume the saved track/position on this initialization.
+    pub resume_on_launch: bool,
+    /// Remember and restore output volume through `state_path`.
+    pub remember_volume: bool,
+    /// Session file, separate from the Spotify one.
+    pub state_path: PathBuf,
+    /// Shuffle upcoming playback (`false` follows folder order).
+    pub shuffle_enabled: bool,
+}
+
+/// Everything Spotify playback needs from application configuration.
+#[derive(Clone)]
+pub struct SpotifyInit {
     /// Web API authorization/token cache and lazy Soloist authorization.
     pub authenticator: Authenticator,
     /// Official Soloist binary and persistent/cache directories.
@@ -262,6 +359,18 @@ pub struct EngineInit {
     pub shuffle_enabled: bool,
 }
 
+/// What a requested check of the music folder found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRescan {
+    /// Files that were not in the library before.
+    pub added: usize,
+    /// Files that are no longer in the folder.
+    pub removed: usize,
+    /// Playable files in the folder now.
+    pub tracks: usize,
+}
+
 enum EngineCommand {
     PlayPause(oneshot::Sender<Result<(), String>>),
     Next(oneshot::Sender<Result<(), String>>),
@@ -282,6 +391,7 @@ enum EngineCommand {
     SetSleepDuration(u32, oneshot::Sender<Result<(), String>>),
     SetSleepTracks(u32, oneshot::Sender<Result<(), String>>),
     ClearSleepTimer(oneshot::Sender<Result<(), String>>),
+    RescanLibrary(oneshot::Sender<Result<LibraryRescan, String>>),
     UpdatePreferences {
         remember_volume: bool,
         poll_interval: Duration,
@@ -437,6 +547,12 @@ impl EngineHandle {
 
     /// Applies preferences that do not require reloading the playlist or
     /// restarting Soloist, without interrupting playback.
+    /// Reads the music folder again now and merges what changed. Local files
+    /// only; answers when the folder has been read.
+    pub async fn rescan_library(&self) -> Result<LibraryRescan, String> {
+        self.request(EngineCommand::RescanLibrary).await
+    }
+
     pub async fn update_preferences(
         &self,
         remember_volume: bool,
@@ -485,6 +601,55 @@ fn read_saved_state(path: &std::path::Path) -> Option<SavedPlaybackState> {
             tracing::warn!(path = %path.display(), %error, "Ignoring an invalid saved playback state");
             None
         }
+    }
+}
+
+/// Replaces the small session file atomically.
+fn write_saved_state(path: &std::path::Path, saved: &SavedPlaybackState) -> std::io::Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    let result = (|| {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec(saved).map_err(std::io::Error::other)?;
+        fs::write(&temporary, json)?;
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// The playback position now, extrapolated from the last known one.
+fn projected_position(state: &PlayerState) -> u64 {
+    let Some(track) = &state.track else {
+        return 0;
+    };
+    let mut position = state.position_ms as f64;
+    if state.speed > 0.0 && state.position_timestamp_ms > 0 {
+        let elapsed = now_unix_ms().saturating_sub(state.position_timestamp_ms) as f64;
+        position += elapsed * state.speed;
+    }
+    if track.duration_ms > 0 {
+        position = position.min(track.duration_ms as f64);
+    }
+    position.max(0.0).round() as u64
+}
+
+fn sleep_duration_secs(minutes: u32) -> Result<u64, String> {
+    if (1..=1440).contains(&minutes) {
+        Ok(u64::from(minutes) * 60)
+    } else {
+        Err("A sleep timer duration must be between 1 and 1440 minutes.".to_owned())
+    }
+}
+
+fn check_sleep_tracks(tracks: u32) -> Result<(), String> {
+    if (1..=99).contains(&tracks) {
+        Ok(())
+    } else {
+        Err("A sleep timer after tracks must be between 1 and 99.".to_owned())
     }
 }
 
@@ -625,12 +790,21 @@ async fn engine_actor(
 ) {
     let mut carry = SessionCarry::default();
     loop {
-        if init.playlist.trim().is_empty() {
+        // Playing local files or choosing a source never keeps Soloist alive.
+        let waiting = match &init {
+            EngineInit::Spotify(spotify) if !spotify.playlist.trim().is_empty() => None,
+            EngineInit::Spotify(_) => Some(PlayerState::setup().with_source(MusicSource::Spotify)),
+            EngineInit::Local(local) if !local.folder.as_os_str().is_empty() => None,
+            EngineInit::Local(_) | EngineInit::ChooseSource => Some(PlayerState::choosing()),
+        };
+        if waiting.is_some() || matches!(init, EngineInit::Local(_)) {
             if let Some(backend) = carry.backend.take() {
                 backend.shutdown().await;
             }
+        }
+        if let Some(state) = waiting {
             carry = SessionCarry::default();
-            state_tx.send_replace(PlayerState::setup());
+            state_tx.send_replace(state);
             match wait_for_retry(&mut commands, &mut init).await {
                 RetryWait::Retry => continue,
                 RetryWait::Reconfigure(next_init) => {
@@ -640,8 +814,45 @@ async fn engine_actor(
                 RetryWait::Shutdown => return,
             }
         }
-        state_tx.send_replace(PlayerState::starting());
-        match ConnectedEngine::initialize(&init, state_tx.clone(), std::mem::take(&mut carry)).await
+        let spotify = match &init {
+            EngineInit::Spotify(spotify) => spotify,
+            EngineInit::ChooseSource => continue,
+            EngineInit::Local(local) => {
+                let SessionCarry {
+                    autoplay, resume, ..
+                } = std::mem::take(&mut carry);
+                let resume = resume || local.resume_on_launch;
+                match local_session::run(local, &mut commands, &state_tx, autoplay, resume).await {
+                    LocalExit::Shutdown => return,
+                    LocalExit::Retry => {
+                        keep_shuffle(&mut init, &state_tx.borrow());
+                        carry.resume = true;
+                    }
+                    LocalExit::Reconfigure {
+                        init: next_init,
+                        autoplay,
+                        resume,
+                    } => {
+                        carry.autoplay = autoplay;
+                        carry.resume = resume;
+                        init = *next_init;
+                    }
+                    LocalExit::Fatal(state) => {
+                        keep_shuffle(&mut init, &state);
+                        state_tx.send_replace(*state);
+                        match wait_for_retry(&mut commands, &mut init).await {
+                            RetryWait::Retry => carry.resume = true,
+                            RetryWait::Reconfigure(next_init) => init = *next_init,
+                            RetryWait::Shutdown => return,
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+        state_tx.send_replace(PlayerState::starting().with_source(MusicSource::Spotify));
+        match ConnectedEngine::initialize(spotify, state_tx.clone(), std::mem::take(&mut carry))
+            .await
         {
             Ok(mut engine) => {
                 let exit = engine.run(&mut commands).await;
@@ -673,7 +884,12 @@ async fn engine_actor(
                         // API connection changed: restarting it would need the
                         // old process to release its data directory first and
                         // drops the Spotify Connect session.
-                        carry = if backend.config().same_process(&next_init.soloist) {
+                        let keep_soloist = matches!(
+                            next_init.as_ref(),
+                            EngineInit::Spotify(next)
+                                if backend.config().same_process(&next.soloist)
+                        );
+                        carry = if keep_soloist {
                             SessionCarry {
                                 backend: Some(backend),
                                 stale_queued,
@@ -709,7 +925,8 @@ async fn engine_actor(
             }
             Err(message) => {
                 tracing::warn!(error = %message, "Desktop playback engine could not start");
-                state_tx.send_replace(PlayerState::error(message));
+                state_tx
+                    .send_replace(PlayerState::error(message).with_source(MusicSource::Spotify));
             }
         }
 
@@ -721,6 +938,14 @@ async fn engine_actor(
             }
             RetryWait::Shutdown => return,
         }
+    }
+}
+
+/// A restarted local session keeps the shuffle mode chosen while it ran. An
+/// error before any track was ready says nothing about it.
+fn keep_shuffle(init: &mut EngineInit, state: &PlayerState) {
+    if let (EngineInit::Local(local), Some(_)) = (init, &state.track) {
+        local.shuffle_enabled = state.shuffle_enabled;
     }
 }
 
@@ -761,8 +986,7 @@ async fn wait_for_retry(
                 poll_interval,
                 reply,
             }) => {
-                init.remember_volume = remember_volume;
-                init.poll_interval = poll_interval;
+                init.update_preferences(remember_volume, poll_interval);
                 let _ = reply.send(Ok(()));
             }
             Some(
@@ -789,6 +1013,12 @@ async fn wait_for_retry(
                 | EngineCommand::PlayUpcoming(_, reply)
                 | EngineCommand::MakeUpcomingNext(_, reply),
             ) => {
+                let _ = reply.send(Err(
+                    "The playback engine is not ready. Check the error message and press Retry."
+                        .to_owned(),
+                ));
+            }
+            Some(EngineCommand::RescanLibrary(reply)) => {
                 let _ = reply.send(Err(
                     "The playback engine is not ready. Check the error message and press Retry."
                         .to_owned(),
@@ -892,7 +1122,7 @@ struct ConnectedEngine {
 
 impl ConnectedEngine {
     async fn initialize(
-        init: &EngineInit,
+        init: &SpotifyInit,
         state_tx: watch::Sender<PlayerState>,
         carry: SessionCarry,
     ) -> Result<Self, String> {
@@ -988,7 +1218,7 @@ impl ConnectedEngine {
                 }
             }
         }
-        let mut state = PlayerState::starting();
+        let mut state = PlayerState::starting().with_source(MusicSource::Spotify);
         state.status = "paused".to_owned();
         state.error = None;
         state.track = Some(NowPlaying::from(&current.track));
@@ -1194,6 +1424,10 @@ impl ConnectedEngine {
                     EngineCommand::ClearSleepTimer(reply) => {
                         let _ = reply.send(self.handle_clear_sleep_timer());
                     }
+                    EngineCommand::RescanLibrary(reply) => {
+                        let _ = reply
+                            .send(Err("Only a local music folder can be refreshed.".to_owned()));
+                    }
                     EngineCommand::UpdatePreferences {
                         remember_volume,
                         poll_interval,
@@ -1214,9 +1448,25 @@ impl ConnectedEngine {
                         return SessionExit::Retry;
                     }
                     EngineCommand::Reconfigure(next_init, reply) => {
-                        let playlist_changed =
-                            next_init.playlist.trim() != self.playlist_setting.trim();
                         let was_playing = self.is_playing_here();
+                        let playlist_changed = match next_init.as_ref() {
+                            EngineInit::Spotify(next) => {
+                                next.playlist.trim() != self.playlist_setting.trim()
+                            }
+                            // Another music source: this session is over. It
+                            // resumes from its saved state when chosen again.
+                            _ => {
+                                self.maybe_save_state(true);
+                                self.pause_if_playing_here().await;
+                                let _ = reply.send(Ok(()));
+                                return SessionExit::Reconfigure {
+                                    init: next_init,
+                                    autoplay: false,
+                                    resume: false,
+                                    playlist_changed: false,
+                                };
+                            }
+                        };
                         self.maybe_save_state(true);
                         self.pause_if_playing_here().await;
                         let _ = reply.send(Ok(()));
@@ -1302,18 +1552,7 @@ impl ConnectedEngine {
     }
 
     fn projected_position_ms(&self) -> u64 {
-        let Some(track) = &self.state.track else {
-            return 0;
-        };
-        let mut position = self.state.position_ms as f64;
-        if self.state.speed > 0.0 && self.state.position_timestamp_ms > 0 {
-            let elapsed = now_unix_ms().saturating_sub(self.state.position_timestamp_ms) as f64;
-            position += elapsed * self.state.speed;
-        }
-        if track.duration_ms > 0 {
-            position = position.min(track.duration_ms as f64);
-        }
-        position.max(0.0).round() as u64
+        projected_position(&self.state)
     }
 
     fn near_track_end(&self) -> bool {
@@ -1369,17 +1608,7 @@ impl ConnectedEngine {
             was_playing: matches!(self.state.status.as_str(), "playing" | "buffering"),
             volume: self.remember_volume.then_some(self.state.volume),
         };
-        let temporary = self.state_path.with_extension("json.tmp");
-        let result = (|| -> std::io::Result<()> {
-            if let Some(parent) = self.state_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let json = serde_json::to_vec(&saved).map_err(std::io::Error::other)?;
-            fs::write(&temporary, json)?;
-            fs::rename(&temporary, &self.state_path)?;
-            Ok(())
-        })();
-        match result {
+        match write_saved_state(&self.state_path, &saved) {
             Ok(()) => {
                 self.last_saved_at = now;
                 self.last_saved_uri = uri;
@@ -1387,7 +1616,6 @@ impl ConnectedEngine {
                 self.last_saved_volume = self.state.volume;
             }
             Err(error) => {
-                let _ = fs::remove_file(&temporary);
                 tracing::warn!(
                     path = %self.state_path.display(),
                     %error,
@@ -1651,10 +1879,7 @@ impl ConnectedEngine {
     }
 
     fn handle_set_sleep_duration(&mut self, minutes: u32) -> Result<(), String> {
-        if !(1..=1440).contains(&minutes) {
-            return Err("A sleep timer duration must be between 1 and 1440 minutes.".to_owned());
-        }
-        let seconds = u64::from(minutes) * 60;
+        let seconds = sleep_duration_secs(minutes)?;
         self.sleep_deadline = Some(Instant::now() + Duration::from_secs(seconds));
         self.sleep_timer = Some(SleepTimerStatus::Duration {
             ends_at_unix_ms: now_unix_ms().saturating_add(seconds * 1000),
@@ -1665,9 +1890,7 @@ impl ConnectedEngine {
     }
 
     fn handle_set_sleep_tracks(&mut self, tracks: u32) -> Result<(), String> {
-        if !(1..=99).contains(&tracks) {
-            return Err("A sleep timer after tracks must be between 1 and 99.".to_owned());
-        }
+        check_sleep_tracks(tracks)?;
         self.sleep_deadline = None;
         self.sleep_timer = Some(SleepTimerStatus::Tracks { remaining: tracks });
         self.state.sleep_timer = self.sleep_timer.clone();
@@ -1964,9 +2187,12 @@ impl ConnectedEngine {
                 item,
                 position,
                 volume,
+                audio_quality,
                 is_active,
                 options,
             } => {
+                // Another device's playback is only mirrored, not heard here.
+                self.state.audio_quality = audio_quality.filter(|_| is_active);
                 self.handle_playback_state(status, uri, item, position, volume, is_active, options)
                     .await?;
             }
@@ -2711,7 +2937,7 @@ mod tests {
     use super::{
         adopt_stale, classify_external_change, foreign_queue, merge_stale, pending_start_matches,
         purged_stale, push_stale, EngineHandle, EngineInit, ExternalChange, NowPlaying,
-        MAX_STALE_QUEUED,
+        SpotifyInit, MAX_STALE_QUEUED,
     };
     use crate::{
         auth::{AuthConfig, Authenticator},
@@ -2947,7 +3173,7 @@ mod tests {
             dir.join("token.json"),
         ))
         .unwrap();
-        let init = EngineInit {
+        let init = EngineInit::Spotify(Box::new(SpotifyInit {
             authenticator: auth,
             soloist: SoloistConfig::new(
                 dir.join("soloist.exe"),
@@ -2960,7 +3186,7 @@ mod tests {
             remember_volume: true,
             state_path: dir.join("playback-state.json"),
             shuffle_enabled: true,
-        };
+        }));
         let handle = EngineHandle::spawn(init);
         let mut entered_setup = false;
         for _ in 0..100 {

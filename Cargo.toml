@@ -7,20 +7,28 @@ resolver = "2"
 version = "0.3.5"
 edition = "2021"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.92"
 authors = ["OxyTune contributors"]
 
 [workspace.dependencies]
 anyhow = "=1.0.105"
+ape-decoder = "=0.3.2"
 async-trait = "=0.1.92"
 clap = { version = "=4.6.10", features = ["derive", "env"] }
+cpal = "=0.18.2"
 directories = "=6.0.0"
+dsd-file = "=0.1.0"
+dsd-pcm = "=0.1.0"
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
+lofty = "=0.26.0"
 rand = "=0.8.5"
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "native-tls"] }
+rubato = "=5.1.1"
 rspotify = { version = "=0.16.1", default-features = false, features = ["client-reqwest", "reqwest-native-tls"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
+symphonia = { version = "=0.6.1", features = ["all"] }
+symphonia-opus = "=0.1.3"
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "sync", "process"] }
 tokio-tungstenite = "=0.28.0"

@@ -229,6 +229,7 @@ fn view_for(state: &PlayerState) -> TrayView {
         None => {
             let line = match state.status.as_str() {
                 "setup" => "Choose a playlist to begin".to_owned(),
+                "choosing" => "Choose Spotify or local files".to_owned(),
                 "error" => "Playback unavailable".to_owned(),
                 _ => "Starting\u{2026}".to_owned(),
             };

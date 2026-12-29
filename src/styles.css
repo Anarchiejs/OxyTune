@@ -1472,6 +1472,25 @@ button:focus-visible {
   to { rotate: 360deg; }
 }
 
+.quality-badge {
+  flex: 0 0 auto;
+  height: 12px;
+  margin: 0 auto;
+  font-size: 10px;
+  line-height: 12px;
+  letter-spacing: 0.04em;
+  text-align: center;
+  opacity: 0.55;
+}
+
+.quality-badge[data-tier="lossless"] {
+  opacity: 0.85;
+}
+
+.app[data-immersive="true"] .quality-badge {
+  visibility: hidden;
+}
+
 .volume-row {
   display: flex;
   flex: 0 0 auto;
@@ -1890,6 +1909,10 @@ html[data-vt="immersive"]::view-transition-new(content) {
   margin-right: -6px;
 }
 
+.refresh-button.is-busy .icon {
+  animation: spin 850ms linear infinite;
+}
+
 /* Settings panel */
 
 .settings-form {
@@ -1949,7 +1972,8 @@ html[data-vt="immersive"]::view-transition-new(content) {
 }
 
 .field input[type="text"],
-.field input[type="number"] {
+.field input[type="number"],
+.field select {
   width: 100%;
   height: 42px;
   padding: 0 12px;
@@ -1967,10 +1991,16 @@ html[data-vt="immersive"]::view-transition-new(content) {
   color: rgba(240, 248, 244, 0.35);
 }
 
+.field select option {
+  background: var(--bg-base);
+}
+
+.field select:hover,
 .field input:hover {
   border-color: var(--line-strong);
 }
 
+.field select:focus,
 .field input:focus {
   border-color: color-mix(in srgb, var(--accent-strong) 75%, transparent);
   background: rgba(0, 0, 0, 0.3);
@@ -2223,6 +2253,15 @@ html[data-vt="immersive"]::view-transition-new(content) {
   transition: transform 480ms var(--ease-spring);
 }
 
+.segmented-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.segmented-2 .segment-indicator {
+  width: calc((100% - 8px) / 2);
+}
+
+.segmented:has(input[value="local"]:checked),
 .segmented:has(input[value="mica"]:checked) { --segment-index: 1; }
 .segmented:has(input[value="acrylic"]:checked) { --segment-index: 2; }
 
@@ -3119,6 +3158,117 @@ kbd {
 }
 
 /* First-run tour and mandatory playlist choice */
+
+/* Music source ------------------------------------------------------------ */
+
+.source-panel {
+  /* Below Settings, which can be opened from here. */
+  z-index: 39;
+}
+
+.source-panel.is-busy {
+  pointer-events: none;
+}
+
+.source-panel.is-busy .source-options,
+.source-panel.is-busy .source-folder {
+  opacity: 0.6;
+}
+
+.source-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding-top: 22px;
+}
+
+.source-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.source-option {
+  gap: 15px;
+  padding: 15px 14px;
+}
+
+.source-option .playlist-option-art .icon {
+  width: 24px;
+  height: 24px;
+}
+
+.source-option .playlist-option-copy strong {
+  font-size: 15.5px;
+}
+
+.source-arrow {
+  display: grid;
+  flex: none;
+  color: var(--text-faint);
+  transition: transform 180ms var(--ease-out);
+}
+
+.source-arrow .icon {
+  width: 18px;
+  height: 18px;
+}
+
+.source-option:hover .source-arrow {
+  transform: translateX(3px);
+}
+
+.source-link {
+  align-self: flex-start;
+  padding: 4px 2px;
+  border: 0;
+  color: var(--text-soft);
+  background: none;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+
+.source-link:hover {
+  color: var(--text);
+}
+
+.source-folder {
+  display: flex;
+  flex-direction: column;
+}
+
+.source-folder .primary-button {
+  align-self: flex-end;
+  margin-top: 14px;
+}
+
+.source-body .settings-error {
+  margin: 0;
+}
+
+.source-remember {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+
+.folder-row {
+  display: flex;
+  gap: 8px;
+}
+
+.folder-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.folder-row .secondary-button {
+  flex: none;
+}
 
 .onboarding-layer {
   position: absolute;
